@@ -1,0 +1,19 @@
+[package]
+name = "film"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+exr = "1.74"
+image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
+pollster = "0.4"
+rawler = "0.8"
+rayon = "1.10"
+realfft = "3.5"
+rustfft = "6"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+wgpu = "31"

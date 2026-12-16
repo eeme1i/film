@@ -1,0 +1,105 @@
+name = "Ilford HP5 Plus 400 B&W (Wide-Latitude Cubic Grain)"
+frame_width_mm = 36.0
+frame_height_mm = 24.0
+base_d_min = 0.14
+texel_um = 0.5
+packing_exclusion = 0.70
+
+[scanner]
+psf_sigma_um = 2.3
+veiling_flare = 0.018
+callier_q = 1.08
+callier_saturation = 0.35
+flare_sigma_mm = 1.2
+
+[reciprocity]
+enabled = true
+optimal_flux = 2000.0
+lirf_exponent = 0.24
+hirf_exponent = 0.08
+
+[chemistry]
+enabled = true
+chem_bin_um = 2.0
+dir_diffusion_sigma_um = 12.0
+exhaustion_strength = 0.20
+
+[paper]
+d_min = 0.04
+d_max = 2.10
+gamma = 2.10
+exposure_offset = 0.85
+h_mid = 0.0
+hd_log_h = [-1.20, -0.90, -0.65, -0.40, -0.20, 0.00, 0.20, 0.40, 0.65, 0.95, 1.25]
+hd_density = [0.04, 0.05, 0.09, 0.19, 0.38, 0.74, 1.22, 1.68, 1.96, 2.07, 2.10]
+
+[bayer]
+lens_psf_core_px = 0.85
+lens_psf_wing_px = 1.70
+lens_psf_wing_weight = 0.15
+clip_threshold = 0.985
+max_recovery_stops = 5.0
+white_irradiance = 128.0
+
+[optics]
+enabled = true
+turbidity_sigma_um = [19.0, 11.5, 6.2]
+turbidity_weight = [0.23, 0.16, 0.10]
+base_thickness_um = 128.0
+base_ior = 1.50
+base_absorption_per_mm = 1.5
+emulsion_scatter_um = 17.0
+halation_strength_rgb = [0.26, 0.05, 0.009]
+max_kernel_radius_mm = 1.2
+spectral_weights_rgb = [0.33, 0.45, 0.22]
+
+[spectral]
+enabled = true
+base_cauchy_b_nm2 = 5400.0
+base_absorption_8 = [2.3, 1.95, 1.65, 1.45, 1.30, 1.10, 0.90, 0.80]
+halation_strength_8 = [0.005, 0.009, 0.018, 0.036, 0.09, 0.19, 0.28, 0.34]
+turbidity_sigma_8 = [5.2, 6.4, 9.0, 11.5, 14.0, 16.8, 19.0, 20.5]
+turbidity_weight_8 = [0.09, 0.10, 0.13, 0.16, 0.18, 0.20, 0.23, 0.24]
+panchromatic_sens_8 = [0.10, 0.16, 0.16, 0.16, 0.16, 0.14, 0.09, 0.03]
+
+[[sublayers]]
+name = "fast"
+density_per_um2 = 0.36
+cell_size_um = 4.0
+radius_median_um = 0.70
+radius_sigma_ln = 0.38
+clump_radius_scale = 1.65
+quantum_efficiency = 0.31
+sensitivity_gain = 1.15
+activation_threshold = 4
+fog_probability = 0.010
+peak_density = 1.05
+unexposed_shielding_od = 0.16
+
+[[sublayers]]
+name = "medium"
+density_per_um2 = 1.30
+cell_size_um = 2.0
+radius_median_um = 0.35
+radius_sigma_ln = 0.32
+clump_radius_scale = 1.6
+quantum_efficiency = 0.22
+sensitivity_gain = 0.76
+activation_threshold = 4
+fog_probability = 0.005
+peak_density = 1.55
+unexposed_shielding_od = 0.10
+
+[[sublayers]]
+name = "slow"
+density_per_um2 = 5.2
+cell_size_um = 1.0
+radius_median_um = 0.16
+radius_sigma_ln = 0.26
+clump_radius_scale = 1.6
+quantum_efficiency = 0.15
+sensitivity_gain = 0.54
+activation_threshold = 5
+fog_probability = 0.002
+peak_density = 2.25
+unexposed_shielding_od = 0.0

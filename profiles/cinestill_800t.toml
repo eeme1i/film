@@ -1,0 +1,257 @@
+name = "CineStill 800T Color Negative (Remjet-Free 3200K Tungsten)"
+mode = "color_negative"
+frame_width_mm = 36.0
+frame_height_mm = 24.0
+base_d_min = 0.17
+base_d_min_rgb = [0.16, 0.45, 0.73]
+yellow_filter_od_rgb = [0.02, 0.06, 1.75]
+texel_um = 0.75
+packing_exclusion = 0.70
+
+[scanner]
+psf_sigma_um = 3.6
+veiling_flare = 0.012
+callier_q = 1.03
+callier_saturation = 0.20
+flare_sigma_mm = 1.2
+
+[mask]
+enabled = true
+cyan_mask_g = 0.29
+cyan_mask_b = 0.23
+magenta_mask_b = 0.32
+bleach_rate_c = 0.14
+bleach_rate_m = 0.13
+
+[reciprocity]
+enabled = true
+optimal_flux = 2000.0
+lirf_exponent = 0.24
+hirf_exponent = 0.08
+lirf_exponent_rgb = [0.20, 0.24, 0.28]
+hirf_exponent_rgb = [0.07, 0.08, 0.09]
+
+[paper]
+d_min = 0.04
+d_max = 2.24
+gamma = 2.22
+exposure_offset = 0.85
+h_mid = 0.0
+gamma_rgb = [2.20, 2.24, 2.18]
+exposure_offset_rgb = [0.54, 0.79, 1.04]
+hd_log_h = [-1.20, -0.85, -0.55, -0.35, -0.15, 0.00, 0.15, 0.35, 0.60, 0.90, 1.25]
+hd_density_rgb = [
+    [0.04, 0.06, 0.15, 0.33, 0.72, 1.13, 1.54, 1.92, 2.15, 2.22, 2.24],
+    [0.04, 0.06, 0.15, 0.33, 0.72, 1.14, 1.55, 1.93, 2.15, 2.22, 2.24],
+    [0.04, 0.07, 0.16, 0.34, 0.72, 1.13, 1.53, 1.91, 2.14, 2.21, 2.24],
+]
+
+[bayer]
+lens_psf_core_px = 0.85
+lens_psf_wing_px = 1.70
+lens_psf_wing_weight = 0.15
+clip_threshold = 0.985
+max_recovery_stops = 5.0
+white_irradiance = 128.0
+
+[optics]
+enabled = true
+turbidity_sigma_um = [20.0, 12.5, 6.8]
+turbidity_weight = [0.22, 0.15, 0.09]
+base_thickness_um = 125.0
+base_ior = 1.50
+base_absorption_per_mm = 0.35
+emulsion_scatter_um = 18.0
+halation_strength_rgb = [0.68, 0.16, 0.025]
+max_kernel_radius_mm = 1.2
+spectral_weights_rgb = [0.35, 0.45, 0.20]
+base_bounces = 4
+emulsion_return_reflectance = 0.30
+pressure_plate_reflectance = 0.04
+
+[chemistry]
+enabled = true
+chem_bin_um = 2.0
+dir_diffusion_sigma_um = 15.0
+exhaustion_strength = 0.35
+discrete_crystals = true
+coupler_depletion_strength = 0.20
+dir_matrix = [
+    [1.00, 0.18, 0.05],
+    [0.18, 1.00, 0.18],
+    [0.05, 0.18, 1.00],
+]
+
+[spectral]
+enabled = true
+base_cauchy_b_nm2 = 5800.0
+base_absorption_8 = [2.2, 1.8, 1.4, 1.0, 0.65, 0.40, 0.25, 0.20]
+halation_strength_8 = [0.008, 0.014, 0.024, 0.055, 0.16, 0.44, 0.78, 0.92]
+turbidity_sigma_8 = [5.5, 6.8, 9.5, 12.5, 15.2, 17.8, 20.0, 21.8]
+turbidity_weight_8 = [0.08, 0.09, 0.12, 0.15, 0.17, 0.20, 0.22, 0.24]
+yellow_filter_od_8 = [2.15, 1.95, 1.05, 0.14, 0.04, 0.015, 0.01, 0.01]
+sens_r_8 = [0.14, 0.22, 0.14, 0.03, 0.10, 0.32, 0.48, 0.11]
+sens_g_8 = [0.14, 0.24, 0.18, 0.61, 0.545, 0.04, 0.005, 0.00]
+sens_b_8 = [0.26, 0.48, 0.24, 0.02, 0.00, 0.00, 0.00, 0.00]
+
+[[sublayers]]
+name = "blue_fast"
+color_layer = 2
+receives_yellow_filter = false
+spectral_sensitivity_rgb = [0.01, 0.05, 0.94]
+dye_density_rgb = [0.02, 0.03, 1.00]
+density_per_um2 = 0.85
+cell_size_um = 2.8
+radius_median_um = 0.74
+radius_sigma_ln = 0.35
+clump_radius_scale = 3.8
+quantum_efficiency = 0.32
+sensitivity_gain = 2.05
+activation_threshold = 4
+fog_probability = 0.003
+peak_density = 0.072
+unexposed_shielding_od = 0.14
+
+[[sublayers]]
+name = "blue_medium"
+color_layer = 2
+receives_yellow_filter = false
+spectral_sensitivity_rgb = [0.01, 0.05, 0.94]
+dye_density_rgb = [0.02, 0.03, 1.00]
+density_per_um2 = 2.2
+cell_size_um = 1.7
+radius_median_um = 0.40
+radius_sigma_ln = 0.29
+clump_radius_scale = 4.0
+quantum_efficiency = 0.30
+sensitivity_gain = 1.95
+activation_threshold = 4
+fog_probability = 0.0015
+peak_density = 0.104
+unexposed_shielding_od = 0.10
+
+[[sublayers]]
+name = "blue_slow"
+color_layer = 2
+receives_yellow_filter = false
+spectral_sensitivity_rgb = [0.01, 0.05, 0.94]
+dye_density_rgb = [0.02, 0.03, 1.00]
+density_per_um2 = 5.5
+cell_size_um = 1.0
+radius_median_um = 0.21
+radius_sigma_ln = 0.23
+clump_radius_scale = 4.3
+quantum_efficiency = 0.27
+sensitivity_gain = 2.15
+activation_threshold = 5
+fog_probability = 0.0008
+peak_density = 0.155
+unexposed_shielding_od = 0.06
+
+[[sublayers]]
+name = "green_fast"
+color_layer = 1
+receives_yellow_filter = true
+spectral_sensitivity_rgb = [0.05, 0.90, 0.35]
+dye_density_rgb = [0.03, 1.00, 0.04]
+density_per_um2 = 0.92
+cell_size_um = 2.8
+radius_median_um = 0.72
+radius_sigma_ln = 0.33
+clump_radius_scale = 3.8
+quantum_efficiency = 0.31
+sensitivity_gain = 1.85
+activation_threshold = 4
+fog_probability = 0.003
+peak_density = 0.074
+unexposed_shielding_od = 0.12
+
+[[sublayers]]
+name = "green_medium"
+color_layer = 1
+receives_yellow_filter = true
+spectral_sensitivity_rgb = [0.05, 0.90, 0.35]
+dye_density_rgb = [0.03, 1.00, 0.04]
+density_per_um2 = 2.4
+cell_size_um = 1.7
+radius_median_um = 0.38
+radius_sigma_ln = 0.28
+clump_radius_scale = 4.0
+quantum_efficiency = 0.29
+sensitivity_gain = 1.82
+activation_threshold = 4
+fog_probability = 0.0015
+peak_density = 0.108
+unexposed_shielding_od = 0.08
+
+[[sublayers]]
+name = "green_slow"
+color_layer = 1
+receives_yellow_filter = true
+spectral_sensitivity_rgb = [0.05, 0.90, 0.35]
+dye_density_rgb = [0.03, 1.00, 0.04]
+density_per_um2 = 5.8
+cell_size_um = 1.0
+radius_median_um = 0.21
+radius_sigma_ln = 0.22
+clump_radius_scale = 4.25
+quantum_efficiency = 0.26
+sensitivity_gain = 2.02
+activation_threshold = 5
+fog_probability = 0.0008
+peak_density = 0.158
+unexposed_shielding_od = 0.05
+
+[[sublayers]]
+name = "red_fast"
+color_layer = 0
+receives_yellow_filter = true
+spectral_sensitivity_rgb = [0.92, 0.07, 0.28]
+dye_density_rgb = [1.00, 0.04, 0.02]
+density_per_um2 = 0.88
+cell_size_um = 2.8
+radius_median_um = 0.72
+radius_sigma_ln = 0.34
+clump_radius_scale = 3.8
+quantum_efficiency = 0.30
+sensitivity_gain = 1.85
+activation_threshold = 4
+fog_probability = 0.003
+peak_density = 0.072
+unexposed_shielding_od = 0.10
+
+[[sublayers]]
+name = "red_medium"
+color_layer = 0
+receives_yellow_filter = true
+spectral_sensitivity_rgb = [0.92, 0.07, 0.28]
+dye_density_rgb = [1.00, 0.04, 0.02]
+density_per_um2 = 2.3
+cell_size_um = 1.7
+radius_median_um = 0.39
+radius_sigma_ln = 0.29
+clump_radius_scale = 4.0
+quantum_efficiency = 0.28
+sensitivity_gain = 1.80
+activation_threshold = 4
+fog_probability = 0.0015
+peak_density = 0.104
+unexposed_shielding_od = 0.06
+
+[[sublayers]]
+name = "red_slow"
+color_layer = 0
+receives_yellow_filter = true
+spectral_sensitivity_rgb = [0.92, 0.07, 0.28]
+dye_density_rgb = [1.00, 0.04, 0.02]
+density_per_um2 = 5.6
+cell_size_um = 1.0
+radius_median_um = 0.21
+radius_sigma_ln = 0.23
+clump_radius_scale = 4.3
+quantum_efficiency = 0.25
+sensitivity_gain = 2.00
+activation_threshold = 5
+fog_probability = 0.0008
+peak_density = 0.155
+unexposed_shielding_od = 0.0

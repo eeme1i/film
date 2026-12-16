@@ -1,0 +1,7 @@
+/target
+/out
+/debug_out
+*.exr
+*.tif
+*.tiff
+*.png

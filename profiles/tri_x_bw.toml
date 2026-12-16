@@ -1,0 +1,103 @@
+name = "Tri-X 400 B&W (3-Sublayer Silver Halide)"
+frame_width_mm = 36.0
+frame_height_mm = 24.0
+base_d_min = 0.12
+texel_um = 0.5
+packing_exclusion = 0.70
+
+[scanner]
+psf_sigma_um = 2.2
+veiling_flare = 0.015
+callier_q = 1.15
+callier_saturation = 0.35
+flare_sigma_mm = 1.2
+
+[reciprocity]
+enabled = true
+optimal_flux = 2000.0
+lirf_exponent = 0.28
+hirf_exponent = 0.08
+
+[chemistry]
+enabled = true
+chem_bin_um = 2.0
+dir_diffusion_sigma_um = 14.0
+exhaustion_strength = 0.25
+
+[paper]
+d_min = 0.05
+d_max = 2.15
+gamma = 2.6
+exposure_offset = 0.85
+h_mid = 0.0
+
+[bayer]
+lens_psf_core_px = 0.85
+lens_psf_wing_px = 1.70
+lens_psf_wing_weight = 0.15
+clip_threshold = 0.985
+max_recovery_stops = 5.0
+white_irradiance = 128.0
+
+[optics]
+enabled = true
+turbidity_sigma_um = [18.0, 11.0, 6.0]
+turbidity_weight = [0.22, 0.16, 0.10]
+base_thickness_um = 130.0
+base_ior = 1.50
+base_absorption_per_mm = 1.6
+emulsion_scatter_um = 16.0
+halation_strength_rgb = [0.24, 0.045, 0.008]
+max_kernel_radius_mm = 1.2
+spectral_weights_rgb = [0.35, 0.45, 0.20]
+
+[[sublayers]]
+name = "fast"
+density_per_um2 = 0.35
+cell_size_um = 4.0
+radius_median_um = 0.72
+radius_sigma_ln = 0.35
+clump_radius_scale = 1.6
+quantum_efficiency = 0.30
+sensitivity_gain = 1.0
+activation_threshold = 4
+fog_probability = 0.008
+peak_density = 1.2
+unexposed_shielding_od = 0.15
+
+[[sublayers]]
+name = "medium"
+density_per_um2 = 1.25
+cell_size_um = 2.0
+radius_median_um = 0.36
+radius_sigma_ln = 0.30
+clump_radius_scale = 1.6
+quantum_efficiency = 0.22
+sensitivity_gain = 0.72
+activation_threshold = 4
+fog_probability = 0.004
+peak_density = 1.8
+unexposed_shielding_od = 0.10
+
+[[sublayers]]
+name = "slow"
+density_per_um2 = 5.0
+cell_size_um = 1.0
+radius_median_um = 0.16
+radius_sigma_ln = 0.25
+clump_radius_scale = 1.6
+quantum_efficiency = 0.16
+sensitivity_gain = 0.56
+activation_threshold = 5
+fog_probability = 0.002
+peak_density = 2.6
+unexposed_shielding_od = 0.0
+
+[spectral]
+enabled = false
+base_cauchy_b_nm2 = 5500.0
+base_absorption_8 = [2.4, 2.0, 1.7, 1.5, 1.35, 1.15, 0.95, 0.85]
+halation_strength_8 = [0.004, 0.008, 0.015, 0.032, 0.085, 0.18, 0.26, 0.32]
+turbidity_sigma_8 = [5.0, 6.0, 8.5, 11.0, 13.5, 16.0, 18.0, 19.5]
+turbidity_weight_8 = [0.09, 0.10, 0.13, 0.16, 0.18, 0.20, 0.22, 0.23]
+panchromatic_sens_8 = [0.11, 0.17, 0.17, 0.16, 0.16, 0.13, 0.08, 0.02]
