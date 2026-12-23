@@ -1,12 +1,13 @@
 use std::f32::consts::{LN_10, SQRT_2};
+use std::sync::Arc;
 
 use rayon::prelude::*;
-use realfft::RealFftPlanner;
-use rustfft::FftPlanner;
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::num_complex::Complex;
+use rustfft::{Fft, FftPlanner};
 
 use crate::profile::{OpticsProfile, SpectralProfile};
-use crate::scene::RgbIrradianceField;
+use crate::scene::{IrradianceField, RgbIrradianceField};
 use crate::spectral::{NUM_SPECTRAL_BANDS, SPECTRAL_WAVELENGTHS_NM, SpectralIrradianceField};
 
 /// Output of Stage 2 macro-scale optical transport.
@@ -327,8 +328,8 @@ pub fn build_fresnel_halation_kernel_full(
     const SUB: [f32; 2] = [-0.25, 0.25];
     let mut sum = 0.0f64;
 
-    for dy in -r_i..=r_i {
-        for dx in -r_i..=r_i {
+    for dy in 0..=r_i {
+        for dx in 0..=dy {
             let mut acc = 0.0f32;
             for &sy in &SUB {
                 for &sx in &SUB {
@@ -341,8 +342,7 @@ pub fn build_fresnel_halation_kernel_full(
                 }
             }
             let val = 0.25 * acc;
-            kernel[((dy + r_i) as usize) * side + ((dx + r_i) as usize)] = val;
-            sum += val as f64;
+            sum += set_octant_sym8(&mut kernel, side, r_i, dx, dy, val);
         }
     }
 
@@ -395,13 +395,12 @@ pub fn build_band_optical_kernel(
     let mut mie_sum = 0.0f64;
     let max_mie_um = 6.0 * sigma_um;
 
-    for dy in -r_i..=r_i {
-        for dx in -r_i..=r_i {
+    for dy in 0..=r_i {
+        for dx in 0..=dy {
             let r_um = (((dx * dx + dy * dy) as f32).sqrt()) * pixel_um;
             if r_um <= max_mie_um {
                 let w = (-r_um / sigma_um).exp();
-                mie[((dy + r_i) as usize) * side + ((dx + r_i) as usize)] = w;
-                mie_sum += w as f64;
+                mie_sum += set_octant_sym8(&mut mie, side, r_i, dx, dy, w);
             }
         }
     }
@@ -422,18 +421,344 @@ pub fn build_band_optical_kernel(
     out
 }
 
-fn transpose<T: Copy + Default>(src: &[T], src_w: usize, src_h: usize, dst: &mut [T]) {
+#[inline]
+fn set_octant_sym8(
+    buf: &mut [f32],
+    side: usize,
+    r_i: isize,
+    dx: isize,
+    dy: isize,
+    val: f32,
+) -> f64 {
+    let mut set = |ox: isize, oy: isize| {
+        buf[((oy + r_i) as usize) * side + ((ox + r_i) as usize)] = val;
+    };
+    if dx == 0 && dy == 0 {
+        set(0, 0);
+        val as f64
+    } else if dx == 0 {
+        set(0, dy);
+        set(0, -dy);
+        set(dy, 0);
+        set(-dy, 0);
+        4.0 * (val as f64)
+    } else if dx == dy {
+        set(dx, dx);
+        set(-dx, dx);
+        set(dx, -dx);
+        set(-dx, -dx);
+        4.0 * (val as f64)
+    } else {
+        set(dx, dy);
+        set(-dx, dy);
+        set(dx, -dy);
+        set(-dx, -dy);
+        set(dy, dx);
+        set(-dy, dx);
+        set(dy, -dx);
+        set(-dy, -dx);
+        8.0 * (val as f64)
+    }
+}
+
+fn transpose<T: Copy + Default + Send + Sync>(
+    src: &[T],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [T],
+) {
     const TILE: usize = 32;
-    for y0 in (0..src_h).step_by(TILE) {
-        let y1 = (y0 + TILE).min(src_h);
-        for x0 in (0..src_w).step_by(TILE) {
+    dst.par_chunks_mut(TILE * src_h)
+        .enumerate()
+        .for_each(|(tx, dst_band)| {
+            let x0 = tx * TILE;
             let x1 = (x0 + TILE).min(src_w);
-            for y in y0..y1 {
+            for y0 in (0..src_h).step_by(TILE) {
+                let y1 = (y0 + TILE).min(src_h);
                 for x in x0..x1 {
-                    dst[x * src_h + y] = src[y * src_w + x];
+                    let dst_row = &mut dst_band[(x - x0) * src_h..(x - x0 + 1) * src_h];
+                    for y in y0..y1 {
+                        dst_row[y] = src[y * src_w + x];
+                    }
                 }
             }
+        });
+}
+
+/// Reusable 2D real-to-complex FFT convolution workspace that amortizes plan construction and
+/// padded buffer allocations across multiple bands or color channels of identical dimensions.
+pub struct Fft2dWorkspace {
+    width: usize,
+    height: usize,
+    kernel_radius: usize,
+    pad_w: usize,
+    pad_h: usize,
+    spec_w: usize,
+    r2c: Arc<dyn RealToComplex<f32>>,
+    c2r: Arc<dyn ComplexToReal<f32>>,
+    col_fwd: Arc<dyn Fft<f32>>,
+    col_inv: Arc<dyn Fft<f32>>,
+    pad_real: Vec<f32>,
+    spec: Vec<Complex<f32>>,
+    col_a: Vec<Complex<f32>>,
+    col_b: Vec<Complex<f32>>,
+}
+
+impl Fft2dWorkspace {
+    /// Allocates FFT plans and scratch buffers for `(width x height)` images and `kernel_radius`.
+    pub fn new(width: usize, height: usize, kernel_radius: usize) -> Self {
+        let pad_w = next_fast_fft_len(width + 2 * kernel_radius);
+        let pad_h = next_fast_fft_len(height + 2 * kernel_radius);
+        let spec_w = pad_w / 2 + 1;
+
+        let mut real_planner = RealFftPlanner::<f32>::new();
+        let r2c = real_planner.plan_fft_forward(pad_w);
+        let c2r = real_planner.plan_fft_inverse(pad_w);
+
+        let mut c_planner = FftPlanner::<f32>::new();
+        let col_fwd = c_planner.plan_fft_forward(pad_h);
+        let col_inv = c_planner.plan_fft_inverse(pad_h);
+
+        let zero_c = Complex::new(0.0f32, 0.0);
+        Self {
+            width,
+            height,
+            kernel_radius,
+            pad_w,
+            pad_h,
+            spec_w,
+            r2c,
+            c2r,
+            col_fwd,
+            col_inv,
+            pad_real: vec![0.0f32; pad_w * pad_h],
+            spec: vec![zero_c; pad_h * spec_w],
+            col_a: vec![zero_c; spec_w * pad_h],
+            col_b: vec![zero_c; spec_w * pad_h],
         }
+    }
+
+    fn fill_kernel_pad(&mut self, kernel: &[f32], radius: usize) {
+        let side = 2 * radius + 1;
+        assert_eq!(kernel.len(), side * side);
+        assert!(radius <= self.kernel_radius);
+        self.pad_real.fill(0.0);
+        let r_i = radius as isize;
+        for dy in -r_i..=r_i {
+            let ky = dy.rem_euclid(self.pad_h as isize) as usize;
+            for dx in -r_i..=r_i {
+                let kx = dx.rem_euclid(self.pad_w as isize) as usize;
+                self.pad_real[ky * self.pad_w + kx] =
+                    kernel[((dy + r_i) as usize) * side + ((dx + r_i) as usize)];
+            }
+        }
+    }
+
+    fn fill_input_pad(&mut self, input: &[f32]) {
+        let width = self.width;
+        let height = self.height;
+        let pad_w = self.pad_w;
+        let pad_h = self.pad_h;
+        let radius = self.kernel_radius;
+        assert_eq!(input.len(), width * height);
+
+        self.pad_real
+            .par_chunks_exact_mut(pad_w)
+            .enumerate()
+            .for_each(|(py, row)| {
+                let sy = if py < height {
+                    py
+                } else if py >= pad_h - radius {
+                    0
+                } else {
+                    height - 1
+                };
+                let src_row = &input[sy * width..(sy + 1) * width];
+                row[..width].copy_from_slice(src_row);
+                let right_edge = src_row[width - 1];
+                let left_edge = src_row[0];
+                row[width..pad_w - radius].fill(right_edge);
+                row[pad_w - radius..].fill(left_edge);
+            });
+    }
+
+    fn r2c_and_transpose_to_col_a(&mut self) {
+        let r2c = &self.r2c;
+        self.spec
+            .par_chunks_exact_mut(self.spec_w)
+            .zip(self.pad_real.par_chunks_exact_mut(self.pad_w))
+            .for_each_init(
+                || r2c.make_scratch_vec(),
+                |scratch, (out_row, in_row)| {
+                    r2c.process_with_scratch(in_row, out_row, scratch)
+                        .expect("2d r2c");
+                },
+            );
+        transpose(&self.spec, self.spec_w, self.pad_h, &mut self.col_a);
+    }
+
+    fn col_a_forward_cols(&mut self) {
+        let col_fwd = &self.col_fwd;
+        self.col_a.par_chunks_exact_mut(self.pad_h).for_each_init(
+            || vec![Complex::new(0.0f32, 0.0); col_fwd.get_inplace_scratch_len()],
+            |scratch, col| {
+                col_fwd.process_with_scratch(col, scratch);
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_col_a_with_rhs(
+        width: usize,
+        height: usize,
+        pad_w: usize,
+        pad_h: usize,
+        spec_w: usize,
+        col_fwd: &Arc<dyn Fft<f32>>,
+        col_inv: &Arc<dyn Fft<f32>>,
+        c2r: &Arc<dyn ComplexToReal<f32>>,
+        pad_real: &mut [f32],
+        spec: &mut [Complex<f32>],
+        col_a: &mut [Complex<f32>],
+        rhs_spec: &[Complex<f32>],
+    ) -> Vec<f32> {
+        let norm = 1.0 / ((pad_w * pad_h) as f32);
+        col_a
+            .par_chunks_exact_mut(pad_h)
+            .zip(rhs_spec.par_chunks_exact(pad_h))
+            .for_each_init(
+                || {
+                    let s_len = col_fwd
+                        .get_inplace_scratch_len()
+                        .max(col_inv.get_inplace_scratch_len());
+                    vec![Complex::new(0.0f32, 0.0); s_len]
+                },
+                |scratch, (col, rhs_col)| {
+                    col_fwd.process_with_scratch(col, scratch);
+                    for (a, &b) in col.iter_mut().zip(rhs_col.iter()) {
+                        *a = (*a * b) * norm;
+                    }
+                    col_inv.process_with_scratch(col, scratch);
+                },
+            );
+
+        transpose(col_a, pad_h, spec_w, spec);
+
+        pad_real
+            .par_chunks_exact_mut(pad_w)
+            .zip(spec.par_chunks_exact_mut(spec_w))
+            .for_each_init(
+                || c2r.make_scratch_vec(),
+                |scratch, (out_row, spec_row)| {
+                    spec_row[0].im = 0.0;
+                    spec_row[spec_w - 1].im = 0.0;
+                    c2r.process_with_scratch(spec_row, out_row, scratch)
+                        .expect("2d c2r");
+                },
+            );
+
+        let mut result = vec![0.0f32; width * height];
+        result
+            .par_chunks_exact_mut(width)
+            .enumerate()
+            .for_each(|(y, dst)| {
+                let src = &pad_real[y * pad_w..y * pad_w + width];
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = s.max(0.0);
+                }
+            });
+        result
+    }
+
+    /// Computes the full 2D frequency-domain representation of a `(2*radius+1)^2` kernel.
+    pub fn forward_kernel(&mut self, kernel: &[f32], radius: usize) -> Vec<Complex<f32>> {
+        self.fill_kernel_pad(kernel, radius);
+        self.r2c_and_transpose_to_col_a();
+        self.col_a_forward_cols();
+        self.col_a.clone()
+    }
+
+    /// Computes the full 2D frequency-domain representation of a replicate-padded input plane.
+    pub fn forward_input(&mut self, input: &[f32]) -> Vec<Complex<f32>> {
+        self.fill_input_pad(input);
+        self.r2c_and_transpose_to_col_a();
+        self.col_a_forward_cols();
+        self.col_a.clone()
+    }
+
+    /// Convolves a precomputed input spectrum with a spatial `(2*radius+1)^2` kernel.
+    pub fn convolve_precomputed_input(
+        &mut self,
+        input_spec: &[Complex<f32>],
+        kernel: &[f32],
+        radius: usize,
+    ) -> Vec<f32> {
+        assert_eq!(input_spec.len(), self.spec_w * self.pad_h);
+        self.fill_kernel_pad(kernel, radius);
+        self.r2c_and_transpose_to_col_a();
+        Self::finish_col_a_with_rhs(
+            self.width,
+            self.height,
+            self.pad_w,
+            self.pad_h,
+            self.spec_w,
+            &self.col_fwd,
+            &self.col_inv,
+            &self.c2r,
+            &mut self.pad_real,
+            &mut self.spec,
+            &mut self.col_a,
+            input_spec,
+        )
+    }
+
+    /// Convolves a spatial input image with a precomputed kernel spectrum.
+    pub fn convolve_precomputed_kernel(
+        &mut self,
+        input: &[f32],
+        kernel_spec: &[Complex<f32>],
+    ) -> Vec<f32> {
+        assert_eq!(kernel_spec.len(), self.spec_w * self.pad_h);
+        self.fill_input_pad(input);
+        self.r2c_and_transpose_to_col_a();
+        Self::finish_col_a_with_rhs(
+            self.width,
+            self.height,
+            self.pad_w,
+            self.pad_h,
+            self.spec_w,
+            &self.col_fwd,
+            &self.col_inv,
+            &self.c2r,
+            &mut self.pad_real,
+            &mut self.spec,
+            &mut self.col_a,
+            kernel_spec,
+        )
+    }
+
+    /// Convolves a spatial input image with a spatial kernel with zero intermediate spectrum clones.
+    pub fn convolve(&mut self, input: &[f32], kernel: &[f32], radius: usize) -> Vec<f32> {
+        self.fill_kernel_pad(kernel, radius);
+        self.r2c_and_transpose_to_col_a();
+        self.col_a_forward_cols();
+        std::mem::swap(&mut self.col_a, &mut self.col_b);
+        self.fill_input_pad(input);
+        self.r2c_and_transpose_to_col_a();
+        Self::finish_col_a_with_rhs(
+            self.width,
+            self.height,
+            self.pad_w,
+            self.pad_h,
+            self.spec_w,
+            &self.col_fwd,
+            &self.col_inv,
+            &self.c2r,
+            &mut self.pad_real,
+            &mut self.spec,
+            &mut self.col_a,
+            &self.col_b,
+        )
     }
 }
 
@@ -446,143 +771,8 @@ pub fn convolve_2d_fft(
     kernel: &[f32],
     kernel_radius: usize,
 ) -> Vec<f32> {
-    assert_eq!(input.len(), width * height);
-    let side = 2 * kernel_radius + 1;
-    assert_eq!(kernel.len(), side * side);
-
-    let fft_w = next_fast_fft_len(width + 2 * kernel_radius);
-    let fft_h = next_fast_fft_len(height + 2 * kernel_radius);
-    let spec_w = fft_w / 2 + 1;
-
-    let mut real_planner = RealFftPlanner::<f32>::new();
-    let r2c = real_planner.plan_fft_forward(fft_w);
-    let c2r = real_planner.plan_fft_inverse(fft_w);
-
-    let mut c_planner = FftPlanner::<f32>::new();
-    let col_fwd = c_planner.plan_fft_forward(fft_h);
-    let col_inv = c_planner.plan_fft_inverse(fft_h);
-
-    // 1. Forward 2D FFT of wrapped kernel
-    let mut k_pad = vec![0.0f32; fft_w * fft_h];
-    let r_i = kernel_radius as isize;
-    for dy in -r_i..=r_i {
-        let ky = dy.rem_euclid(fft_h as isize) as usize;
-        for dx in -r_i..=r_i {
-            let kx = dx.rem_euclid(fft_w as isize) as usize;
-            k_pad[ky * fft_w + kx] = kernel[((dy + r_i) as usize) * side + ((dx + r_i) as usize)];
-        }
-    }
-
-    let mut k_spec = vec![Complex::new(0.0f32, 0.0); fft_h * spec_w];
-    k_spec
-        .par_chunks_exact_mut(spec_w)
-        .zip(k_pad.par_chunks_exact_mut(fft_w))
-        .for_each_init(
-            || r2c.make_scratch_vec(),
-            |scratch, (out_row, in_row)| {
-                r2c.process_with_scratch(in_row, out_row, scratch)
-                    .expect("kernel r2c");
-            },
-        );
-    drop(k_pad);
-
-    let mut k_col = vec![Complex::new(0.0f32, 0.0); spec_w * fft_h];
-    transpose(&k_spec, spec_w, fft_h, &mut k_col);
-    drop(k_spec);
-
-    k_col.par_chunks_exact_mut(fft_h).for_each_init(
-        || vec![Complex::new(0.0f32, 0.0); col_fwd.get_inplace_scratch_len()],
-        |scratch, col| {
-            col_fwd.process_with_scratch(col, scratch);
-        },
-    );
-
-    // 2. Forward 2D FFT of replicate-padded input
-    let mut in_pad = vec![0.0f32; fft_w * fft_h];
-    in_pad
-        .par_chunks_exact_mut(fft_w)
-        .enumerate()
-        .for_each(|(py, row)| {
-            let sy = if py < height {
-                py
-            } else if py >= fft_h - kernel_radius {
-                0
-            } else {
-                height - 1
-            };
-            let src_row = &input[sy * width..(sy + 1) * width];
-            row[..width].copy_from_slice(src_row);
-            let right_edge = src_row[width - 1];
-            let left_edge = src_row[0];
-            row[width..fft_w - kernel_radius].fill(right_edge);
-            row[fft_w - kernel_radius..].fill(left_edge);
-        });
-
-    let mut in_spec = vec![Complex::new(0.0f32, 0.0); fft_h * spec_w];
-    in_spec
-        .par_chunks_exact_mut(spec_w)
-        .zip(in_pad.par_chunks_exact_mut(fft_w))
-        .for_each_init(
-            || r2c.make_scratch_vec(),
-            |scratch, (out_row, in_row)| {
-                r2c.process_with_scratch(in_row, out_row, scratch)
-                    .expect("input r2c");
-            },
-        );
-    drop(in_pad);
-
-    let mut in_col = vec![Complex::new(0.0f32, 0.0); spec_w * fft_h];
-    transpose(&in_spec, spec_w, fft_h, &mut in_col);
-
-    // 3. Column forward FFT -> pointwise multiply -> column inverse FFT
-    let norm = 1.0 / ((fft_w * fft_h) as f32);
-    in_col
-        .par_chunks_exact_mut(fft_h)
-        .zip(k_col.par_chunks_exact(fft_h))
-        .for_each_init(
-            || {
-                let s_len = col_fwd
-                    .get_inplace_scratch_len()
-                    .max(col_inv.get_inplace_scratch_len());
-                vec![Complex::new(0.0f32, 0.0); s_len]
-            },
-            |scratch, (col, k_c)| {
-                col_fwd.process_with_scratch(col, scratch);
-                for (a, &b) in col.iter_mut().zip(k_c.iter()) {
-                    *a = (*a * b) * norm;
-                }
-                col_inv.process_with_scratch(col, scratch);
-            },
-        );
-    drop(k_col);
-
-    // 4. Transpose back -> row inverse C2R -> crop active [width x height]
-    transpose(&in_col, fft_h, spec_w, &mut in_spec);
-    drop(in_col);
-
-    let mut out_pad = vec![0.0f32; fft_w * fft_h];
-    out_pad
-        .par_chunks_exact_mut(fft_w)
-        .zip(in_spec.par_chunks_exact_mut(spec_w))
-        .for_each_init(
-            || c2r.make_scratch_vec(),
-            |scratch, (out_row, spec_row)| {
-                spec_row[0].im = 0.0;
-                spec_row[spec_w - 1].im = 0.0;
-                c2r.process_with_scratch(spec_row, out_row, scratch)
-                    .expect("output c2r");
-            },
-        );
-
-    let mut result = vec![0.0f32; width * height];
-    for y in 0..height {
-        let src = &out_pad[y * fft_w..y * fft_w + width];
-        let dst = &mut result[y * width..(y + 1) * width];
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
-            *d = s.max(0.0);
-        }
-    }
-    result
+    let mut ws = Fft2dWorkspace::new(width, height, kernel_radius);
+    ws.convolve(input, kernel, kernel_radius)
 }
 
 /// Applies Stage 2 intra-emulsion Mie turbidity and annular Fresnel base-interface halation
@@ -595,12 +785,13 @@ pub fn apply_optical_transport(
     let pixel_um = input.frame_w_um / (input.width as f32);
     let radius_px = ((optics.max_kernel_radius_mm * 1000.0) / pixel_um)
         .ceil()
-        .clamp(8.0, 384.0) as usize;
+        .clamp(8.0, 512.0) as usize;
 
     let halation_kernel = build_fresnel_halation_kernel(pixel_um, radius_px, optics);
 
     let w = input.width as usize;
     let h = input.height as usize;
+    let mut ws = Fft2dWorkspace::new(w, h, radius_px);
 
     let k_r = build_channel_optical_kernel(
         pixel_um,
@@ -610,7 +801,7 @@ pub fn apply_optical_transport(
         &halation_kernel,
         halation_multiplier,
     );
-    let out_r = convolve_2d_fft(&input.r, w, h, &k_r, radius_px);
+    let out_r = ws.convolve(&input.r, &k_r, radius_px);
 
     let k_g = build_channel_optical_kernel(
         pixel_um,
@@ -620,7 +811,7 @@ pub fn apply_optical_transport(
         &halation_kernel,
         halation_multiplier,
     );
-    let out_g = convolve_2d_fft(&input.g, w, h, &k_g, radius_px);
+    let out_g = ws.convolve(&input.g, &k_g, radius_px);
 
     let k_b = build_channel_optical_kernel(
         pixel_um,
@@ -630,7 +821,7 @@ pub fn apply_optical_transport(
         &halation_kernel,
         halation_multiplier,
     );
-    let out_b = convolve_2d_fft(&input.b, w, h, &k_b, radius_px);
+    let out_b = ws.convolve(&input.b, &k_b, radius_px);
 
     OpticalTransportResult {
         irradiance: RgbIrradianceField {
@@ -658,17 +849,17 @@ pub fn apply_spectral_optical_transport(
     let pixel_um = input.frame_w_um / (input.width as f32);
     let radius_px = ((optics.max_kernel_radius_mm * 1000.0) / pixel_um)
         .ceil()
-        .clamp(8.0, 384.0) as usize;
+        .clamp(8.0, 512.0) as usize;
     let w = input.width as usize;
     let h = input.height as usize;
+    let mut ws = Fft2dWorkspace::new(w, h, radius_px);
 
     let mut out_bands: [Vec<f32>; NUM_SPECTRAL_BANDS] = std::array::from_fn(|_| Vec::new());
     let mut down_bands: [Vec<f32>; NUM_SPECTRAL_BANDS] = std::array::from_fn(|_| Vec::new());
     let mut hal_bands: [Vec<f32>; NUM_SPECTRAL_BANDS] = std::array::from_fn(|_| Vec::new());
     let mut diag_halation_kernel = Vec::new();
 
-    for b in 0..NUM_SPECTRAL_BANDS {
-        let lam = SPECTRAL_WAVELENGTHS_NM[b];
+    for (b, &lam) in SPECTRAL_WAVELENGTHS_NM.iter().enumerate() {
         let ior = base_ior_for_wavelength(optics.base_ior, spectral.base_cauchy_b_nm2, lam);
         let hal_kernel = build_fresnel_halation_kernel_full(
             pixel_um,
@@ -690,22 +881,18 @@ pub fn apply_spectral_optical_transport(
             0.0,
             &hal_kernel,
         );
+        let in_spec = ws.forward_input(&input.bands[b]);
         let down_scale = 1.0 / (1.0 + hal_w);
-        let mut down_out = convolve_2d_fft(&input.bands[b], w, h, &down_kernel, radius_px);
+        let mut down_out = ws.convolve_precomputed_input(&in_spec, &down_kernel, radius_px);
         if hal_w > 0.0 {
-            for v in &mut down_out {
-                *v *= down_scale;
-            }
+            down_out.par_iter_mut().for_each(|v| *v *= down_scale);
             let hal_scale = hal_w * down_scale;
-            let mut hal_out = convolve_2d_fft(&input.bands[b], w, h, &hal_kernel, radius_px);
-            for v in &mut hal_out {
-                *v *= hal_scale;
-            }
-            let comb = down_out
-                .iter()
-                .zip(hal_out.iter())
-                .map(|(&d, &hl)| d + hl)
-                .collect();
+            let mut hal_out = ws.convolve_precomputed_input(&in_spec, &hal_kernel, radius_px);
+            hal_out.par_iter_mut().for_each(|v| *v *= hal_scale);
+            let mut comb = vec![0.0f32; w * h];
+            comb.par_iter_mut()
+                .zip(down_out.par_iter().zip(hal_out.par_iter()))
+                .for_each(|(c, (&d, &hl))| *c = d + hl);
             out_bands[b] = comb;
             down_bands[b] = down_out;
             hal_bands[b] = hal_out;
@@ -743,5 +930,209 @@ pub fn apply_spectral_optical_transport(
         },
         halation_kernel: diag_halation_kernel,
         kernel_radius_px: radius_px,
+    }
+}
+
+/// Streams Stage 2 8-band spectral optical transport one band at a time and projects directly to
+/// depth-resolved RGB emulsion actinic layers, avoiding storing 24 full-frame band buffers in RAM.
+pub fn apply_spectral_optical_transport_streamed_color(
+    input_spec: Option<&SpectralIrradianceField>,
+    input_rgb: Option<&RgbIrradianceField>,
+    optics: &OpticsProfile,
+    spectral: &SpectralProfile,
+    halation_multiplier: f32,
+) -> RgbIrradianceField {
+    let (width, height, frame_w_um, frame_h_um) = match (input_spec, input_rgb) {
+        (Some(s), _) => (s.width, s.height, s.frame_w_um, s.frame_h_um),
+        (None, Some(r)) => (r.width, r.height, r.frame_w_um, r.frame_h_um),
+        (None, None) => panic!("streamed spectral optics requires spectral or RGB input"),
+    };
+    let pixel_um = frame_w_um / (width as f32);
+    let radius_px = ((optics.max_kernel_radius_mm * 1000.0) / pixel_um)
+        .ceil()
+        .clamp(8.0, 512.0) as usize;
+    let w = width as usize;
+    let h = height as usize;
+    let len = w * h;
+
+    let mut ws = Fft2dWorkspace::new(w, h, radius_px);
+    let mut band_scratch = Vec::new();
+    let mut out_r = vec![0.0f32; len];
+    let mut out_g = vec![0.0f32; len];
+    let mut out_b = vec![0.0f32; len];
+    let atten = spectral.upward_halation_atten_rgb;
+
+    for (b, &lam) in SPECTRAL_WAVELENGTHS_NM.iter().enumerate() {
+        let ior = base_ior_for_wavelength(optics.base_ior, spectral.base_cauchy_b_nm2, lam);
+        let hal_kernel = build_fresnel_halation_kernel_full(
+            pixel_um,
+            radius_px,
+            optics.base_thickness_um,
+            ior,
+            spectral.base_absorption_8[b],
+            optics.emulsion_scatter_um,
+            optics.base_bounces,
+            optics.emulsion_return_reflectance,
+            optics.pressure_plate_reflectance,
+        );
+        let hal_w = (spectral.halation_strength_8[b] * halation_multiplier).max(0.0);
+        let down_kernel = build_band_optical_kernel(
+            pixel_um,
+            radius_px,
+            spectral.turbidity_sigma_8[b],
+            spectral.turbidity_weight_8[b],
+            0.0,
+            &hal_kernel,
+        );
+
+        let in_spec = match input_spec {
+            Some(s) => ws.forward_input(&s.bands[b]),
+            None => {
+                SpectralIrradianceField::rgb_to_band_into(
+                    input_rgb.expect("rgb input"),
+                    b,
+                    &mut band_scratch,
+                );
+                ws.forward_input(&band_scratch)
+            }
+        };
+
+        let t_yf = (-LN_10 * spectral.yellow_filter_od_8[b]).exp();
+        let down_scale = 1.0 / (1.0 + hal_w);
+        let s_dr = down_scale * t_yf * spectral.sens_r_8[b];
+        let s_dg = down_scale * t_yf * spectral.sens_g_8[b];
+        let s_db = down_scale * spectral.sens_b_8[b];
+
+        let down_out = ws.convolve_precomputed_input(&in_spec, &down_kernel, radius_px);
+        if hal_w > 0.0 {
+            let hal_scale = hal_w * down_scale;
+            let s_hr = hal_scale * spectral.sens_r_8[b] * atten[0];
+            let s_hg = hal_scale * spectral.sens_g_8[b] * atten[1];
+            let s_hb = hal_scale * t_yf * spectral.sens_b_8[b] * atten[2];
+            let hal_out = ws.convolve_precomputed_input(&in_spec, &hal_kernel, radius_px);
+            out_r
+                .par_iter_mut()
+                .zip(out_g.par_iter_mut())
+                .zip(out_b.par_iter_mut())
+                .zip(down_out.par_iter().zip(hal_out.par_iter()))
+                .for_each(|(((ro, go), bo), (&sd, &sh))| {
+                    *ro += sd * s_dr + sh * s_hr;
+                    *go += sd * s_dg + sh * s_hg;
+                    *bo += sd * s_db + sh * s_hb;
+                });
+        } else {
+            out_r
+                .par_iter_mut()
+                .zip(out_g.par_iter_mut())
+                .zip(out_b.par_iter_mut())
+                .zip(down_out.par_iter())
+                .for_each(|(((ro, go), bo), &sd)| {
+                    *ro += sd * s_dr;
+                    *go += sd * s_dg;
+                    *bo += sd * s_db;
+                });
+        }
+    }
+
+    RgbIrradianceField {
+        width,
+        height,
+        frame_w_um,
+        frame_h_um,
+        r: out_r,
+        g: out_g,
+        b: out_b,
+    }
+}
+
+/// Streams Stage 2 8-band spectral optical transport one band at a time and projects directly onto a
+/// panchromatic B&W exposure plane without holding 24 full-frame bands in RAM.
+pub fn apply_spectral_optical_transport_streamed_bw(
+    input_spec: Option<&SpectralIrradianceField>,
+    input_rgb: Option<&RgbIrradianceField>,
+    optics: &OpticsProfile,
+    spectral: &SpectralProfile,
+    halation_multiplier: f32,
+) -> IrradianceField {
+    let (width, height, frame_w_um, frame_h_um) = match (input_spec, input_rgb) {
+        (Some(s), _) => (s.width, s.height, s.frame_w_um, s.frame_h_um),
+        (None, Some(r)) => (r.width, r.height, r.frame_w_um, r.frame_h_um),
+        (None, None) => panic!("streamed spectral optics requires spectral or RGB input"),
+    };
+    let pixel_um = frame_w_um / (width as f32);
+    let radius_px = ((optics.max_kernel_radius_mm * 1000.0) / pixel_um)
+        .ceil()
+        .clamp(8.0, 512.0) as usize;
+    let w = width as usize;
+    let h = height as usize;
+    let len = w * h;
+
+    let sum: f32 = spectral.panchromatic_sens_8.iter().sum::<f32>().max(1e-6);
+    let mut ws = Fft2dWorkspace::new(w, h, radius_px);
+    let mut band_scratch = Vec::new();
+    let mut data = vec![0.0f32; len];
+
+    for (b, &lam) in SPECTRAL_WAVELENGTHS_NM.iter().enumerate() {
+        let ior = base_ior_for_wavelength(optics.base_ior, spectral.base_cauchy_b_nm2, lam);
+        let hal_kernel = build_fresnel_halation_kernel_full(
+            pixel_um,
+            radius_px,
+            optics.base_thickness_um,
+            ior,
+            spectral.base_absorption_8[b],
+            optics.emulsion_scatter_um,
+            optics.base_bounces,
+            optics.emulsion_return_reflectance,
+            optics.pressure_plate_reflectance,
+        );
+        let hal_w = (spectral.halation_strength_8[b] * halation_multiplier).max(0.0);
+        let down_kernel = build_band_optical_kernel(
+            pixel_um,
+            radius_px,
+            spectral.turbidity_sigma_8[b],
+            spectral.turbidity_weight_8[b],
+            0.0,
+            &hal_kernel,
+        );
+
+        let in_spec = match input_spec {
+            Some(s) => ws.forward_input(&s.bands[b]),
+            None => {
+                SpectralIrradianceField::rgb_to_band_into(
+                    input_rgb.expect("rgb input"),
+                    b,
+                    &mut band_scratch,
+                );
+                ws.forward_input(&band_scratch)
+            }
+        };
+
+        let weight_b = spectral.panchromatic_sens_8[b] / sum;
+        let down_scale = 1.0 / (1.0 + hal_w);
+        let s_d = down_scale * weight_b;
+        let down_out = ws.convolve_precomputed_input(&in_spec, &down_kernel, radius_px);
+        if hal_w > 0.0 {
+            let s_h = hal_w * down_scale * weight_b;
+            let hal_out = ws.convolve_precomputed_input(&in_spec, &hal_kernel, radius_px);
+            data.par_iter_mut()
+                .zip(down_out.par_iter().zip(hal_out.par_iter()))
+                .for_each(|(dst, (&sd, &sh))| {
+                    *dst += sd * s_d + sh * s_h;
+                });
+        } else {
+            data.par_iter_mut()
+                .zip(down_out.par_iter())
+                .for_each(|(dst, &sd)| {
+                    *dst += sd * s_d;
+                });
+        }
+    }
+
+    IrradianceField {
+        width,
+        height,
+        frame_w_um,
+        frame_h_um,
+        data,
     }
 }

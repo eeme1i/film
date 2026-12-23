@@ -26,6 +26,7 @@ fn all_builtin_stocks_load_validate_and_render_distinctly() {
         FilmStock::Gold200,
         FilmStock::Cinestill800t,
         FilmStock::Ektar100,
+        FilmStock::Natura1600,
     ];
     for stock in all_stocks {
         let profile = FilmProfile::from_stock(stock).expect("load built-in stock");
@@ -79,6 +80,7 @@ fn all_builtin_stocks_load_validate_and_render_distinctly() {
             mode: MeterMode::Average,
             target_reflectance: 0.18,
             color_head_strength: 1.0,
+            ..AutoMeterConfig::default()
         },
     );
     let hp5_off = solve_auto_print_exposure_bw(
@@ -90,6 +92,7 @@ fn all_builtin_stocks_load_validate_and_render_distinctly() {
             mode: MeterMode::Average,
             target_reflectance: 0.18,
             color_head_strength: 1.0,
+            ..AutoMeterConfig::default()
         },
     );
     let tx_print = apply_print_paper(&tx_neg.transmittance, &bw_tri_x.paper, Some(tx_off));
@@ -115,11 +118,12 @@ fn all_builtin_stocks_load_validate_and_render_distinctly() {
         "expected Tri-X to show higher print contrast than HP5: Tri-X={tx_contrast}, HP5={hp5_contrast}"
     );
 
-    // 2. Color stock comparison: Grain (Ektar < Portra < Cinestill) and Balance (Gold warm vs Cinestill tungsten)
+    // 2. Color stock comparison: Grain (Ektar < Portra < Cinestill < Natura1600) and Balance (Gold warm vs Cinestill tungsten)
     let portra = FilmProfile::from_stock(FilmStock::Portra400).expect("portra");
     let gold = FilmProfile::from_stock(FilmStock::Gold200).expect("gold");
     let cinestill = FilmProfile::from_stock(FilmStock::Cinestill800t).expect("cinestill");
     let ektar = FilmProfile::from_stock(FilmStock::Ektar100).expect("ektar");
+    let natura = FilmProfile::from_stock(FilmStock::Natura1600).expect("natura");
 
     let fw = 128u32;
     let fh = 128u32;
@@ -163,6 +167,7 @@ fn all_builtin_stocks_load_validate_and_render_distinctly() {
                 mode: MeterMode::Average,
                 target_reflectance: 0.18,
                 color_head_strength: 1.0,
+            ..AutoMeterConfig::default()
             },
         );
         let norm_print = apply_print_paper_rgb_offsets(&neg.transmittance, &prof.paper, auto_offsets);
@@ -173,12 +178,14 @@ fn all_builtin_stocks_load_validate_and_render_distinctly() {
     let (p_gold, n_gold, v_gold) = render_color_print(&mut color_gpu, &gold);
     let (p_cine, n_cine, v_cine) = render_color_print(&mut color_gpu, &cinestill);
     let (p_ektar, n_ektar, v_ektar) = render_color_print(&mut color_gpu, &ektar);
+    let (p_natura, n_natura, v_natura) = render_color_print(&mut color_gpu, &natura);
 
     for (name, vram) in [
         ("Portra 400", v_portra),
         ("Gold 200", v_gold),
         ("Cinestill 800T", v_cine),
         ("Ektar 100", v_ektar),
+        ("Natura 1600", v_natura),
     ] {
         assert!(
             vram < 80 * 1024 * 1024,
@@ -209,12 +216,14 @@ fn all_builtin_stocks_load_validate_and_render_distinctly() {
     let (m_gold, _) = stats(&p_gold);
     let (m_cine, _) = stats(&p_cine);
     let (m_ektar, _) = stats(&p_ektar);
+    let (m_natura, _) = stats(&p_natura);
 
     for (name, m) in [
         ("Portra 400", m_portra),
         ("Gold 200", m_gold),
         ("Cinestill 800T", m_cine),
         ("Ektar 100", m_ektar),
+        ("Natura 1600", m_natura),
     ] {
         assert!(
             m[1] > 0.05 && m[1] < 0.30,
@@ -226,13 +235,14 @@ fn all_builtin_stocks_load_validate_and_render_distinctly() {
     let (_, std_gold) = stats(&n_gold);
     let (_, std_cine) = stats(&n_cine);
     let (_, std_ektar) = stats(&n_ektar);
+    let (_, std_natura) = stats(&n_natura);
 
     eprintln!(
-        "Flat daylight print stats -> Portra={m_portra:?} norm_std={std_portra:.4}, Gold={m_gold:?} norm_std={std_gold:.4}, Cinestill={m_cine:?} norm_std={std_cine:.4}, Ektar={m_ektar:?} norm_std={std_ektar:.4}"
+        "Flat daylight print stats -> Portra={m_portra:?} norm_std={std_portra:.4}, Gold={m_gold:?} norm_std={std_gold:.4}, Cinestill={m_cine:?} norm_std={std_cine:.4}, Ektar={m_ektar:?} norm_std={std_ektar:.4}, Natura1600={m_natura:?} norm_std={std_natura:.4}"
     );
     assert!(
-        std_ektar < std_portra && std_portra < std_cine,
-        "expected Ektar ({std_ektar}) < Portra ({std_portra}) < Cinestill ({std_cine}) normalized print grain"
+        std_ektar < std_portra && std_portra < std_cine && std_cine < std_natura,
+        "expected Ektar ({std_ektar}) < Portra ({std_portra}) < Cinestill ({std_cine}) < Natura1600 ({std_natura}) normalized print grain"
     );
 
     let rb_gold = m_gold[0] / m_gold[2].max(1e-4);
@@ -286,6 +296,7 @@ fn tabulated_hd_paper_curve_and_auto_metering() {
             mode: MeterMode::Average,
             target_reflectance: 0.18,
             color_head_strength: 1.0,
+            ..AutoMeterConfig::default()
         },
     );
     let printed_bw = apply_print_paper(&bw_neg, &hp5.paper, Some(solved_bw));
@@ -309,6 +320,7 @@ fn tabulated_hd_paper_curve_and_auto_metering() {
             mode: MeterMode::Center,
             target_reflectance: 0.18,
             color_head_strength: 1.0,
+            ..AutoMeterConfig::default()
         },
     );
     let printed_color = apply_print_paper_rgb_offsets(&color_neg, &ektar.paper, offsets);

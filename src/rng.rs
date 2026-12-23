@@ -336,6 +336,47 @@ pub fn solarization_survival_prob(lambda: f32, threshold: f32, strength: f32) ->
     det_exp(-strength * ln_ratio * ln_ratio).clamp(0.0, 1.0)
 }
 
+#[inline]
+fn clump_grid_val(seed: u32, octave: u32, ix: i32, iy: i32) -> f32 {
+    let mut h = pcg_hash(seed ^ octave.wrapping_mul(0x9E37_79B9u32));
+    h = pcg_hash(h ^ (ix as u32));
+    h = pcg_hash(h ^ (iy as u32));
+    let u1 = ((h & 0xFFFu32) as f32) * (1.0 / 4095.0);
+    let u2 = (((h >> 12u32) & 0xFFFu32) as f32) * (1.0 / 4095.0);
+    (u1 + u2) - 1.0
+}
+
+#[inline]
+fn clump_value_noise_2d(seed: u32, octave: u32, x_um: f32, y_um: f32, cell_um: f32) -> f32 {
+    let u = x_um / cell_um;
+    let v = y_um / cell_um;
+    let ix = u.floor() as i32;
+    let iy = v.floor() as i32;
+    let fx = u - (ix as f32);
+    let fy = v - (iy as f32);
+    let sx = fx * fx * fx * fx.mul_add(fx.mul_add(6.0, -15.0), 10.0);
+    let sy = fy * fy * fy * fy.mul_add(fy.mul_add(6.0, -15.0), 10.0);
+    let n00 = clump_grid_val(seed, octave, ix, iy);
+    let n10 = clump_grid_val(seed, octave, ix + 1, iy);
+    let n01 = clump_grid_val(seed, octave, ix, iy + 1);
+    let n11 = clump_grid_val(seed, octave, ix + 1, iy + 1);
+    let nx0 = (n10 - n00).mul_add(sx, n00);
+    let nx1 = (n11 - n01).mul_add(sx, n01);
+    (nx1 - nx0).mul_add(sy, nx0)
+}
+
+/// Stateless unit-mean micro-clumping modulation (`3.5 µm` + `7.0 µm` octaves).
+#[inline]
+pub fn emulsion_clump_factor(seed: u32, x_um: f32, y_um: f32, strength: f32) -> f32 {
+    if strength <= 0.0 {
+        return 1.0;
+    }
+    let n1 = clump_value_noise_2d(seed, 1u32, x_um, y_um, 3.5);
+    let n2 = clump_value_noise_2d(seed, 2u32, x_um, y_um, 7.0);
+    let n = 0.72f32.mul_add(n1, 0.28 * n2) * 3.7;
+    det_exp(strength.mul_add(n, -0.5 * strength * strength))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

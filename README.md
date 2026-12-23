@@ -23,7 +23,7 @@ Instead of applying grain and halation on top of a demosaiced Cartesian RGB grid
 4. **Virtual Scanner Readout, Auto-Metering, Paper Colorimetry & Metrology** (`src/readout.rs`, `src/metrology.rs`):
    - Supports both broadband and **8-band polychromatic Beer–Lambert spectral readout** (`--readout status-m|scanner-led|enlarger`) with saturating Callier $Q(D)$, Gaussian scanner lens PSF, and spatially resolved heavy-tailed Moffat veiling flare (`flare_sigma_mm`).
    - Optional automatic negative densitometry and RA-4 color-head metering (`--auto-print`, `--meter-mode`, `--meter-target`, `--color-head-strength`), Williams–Clapper internal multiple-reflection print paper physics (`--williams-clapper`), and **D65 CIE 1931 XYZ paper spectral colorimetry** (`--spectral-paper`).
-   - Built-in stock presets (`--stock`: `tri-x`, `hp5`, `portra400`, `gold200`, `cinestill800t`, `ektar100`) with logistic or monotone PCHIP tabulated paper H&D curves, 16-bit sRGB PNG/TIFF or linear f32 OpenEXR export (`--debug-dumps`), and quantitative sensitometry, Selwyn RMS granularity, and knife-edge MTF metrology (`src/metrology.rs`).
+   - Built-in stock presets (`--stock`: `tri-x`, `hp5`, `portra400`, `gold200`, `cinestill800t`, `ektar100`, `natura1600`) with logistic or monotone PCHIP tabulated paper H&D curves, 16-bit sRGB PNG/TIFF or linear f32 OpenEXR export (`--debug-dumps`), and quantitative sensitometry, Selwyn RMS granularity, and knife-edge MTF metrology (`src/metrology.rs`).
 
 ## Quickstart
 
@@ -55,16 +55,19 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools cargo build --release
 # 6. Real camera RAW / DNG (fast 4x3 mm crop first, then full frame)
 ./target/release/film --color --input photo.dng --crop 12,8,4,3 --output out/crop.png --debug-dumps debug_crop
 ./target/release/film --color --input photo.dng --px-per-mm 100 --output out/full.png
+# 7. Simulate 16mm motion-picture film look (true 10.26x7.49 mm gate grain & halation)
+./target/release/film --stock cinestill800t --format 16mm --gate-crop --input photo.dng --auto-print --williams-clapper --spectral-paper --output out/16mm.png
 ```
 
 ### Highest-Quality / Most Accurate Render
 
-For maximum physical fidelity on a real camera photo, combine bracketed HDR RAW input, 8-band depth-resolved multi-bounce spectral transport, a `0.5 µm` hard-core packed emulsion grid, physical shutter reciprocity, narrowband spectral scanner readout, Williams–Clapper + CIE XYZ paper colorimetry with auto-metering, and lossless 16-bit TIFF (or linear `.exr`) output:
+For maximum physical fidelity on a real camera photo, combine bracketed HDR RAW input, 8-band depth-resolved multi-bounce spectral transport, a `0.5 µm` hard-core packed emulsion grid, physical shutter reciprocity, narrowband spectral scanner readout, Williams–Clapper + CIE XYZ paper colorimetry with film-base black-point-anchored auto-metering, and lossless 16-bit TIFF (or linear `.exr`) output:
 
 ```sh
 ./target/release/film \
   --input shot_under.dng shot_mid.dng shot_over.dng \
   --stock portra400 \
+  --format 35mm \
   --spectral \
   --shutter-s 0.008 \
   --texel-um 0.5 \
@@ -75,6 +78,8 @@ For maximum physical fidelity on a real camera photo, combine bracketed HDR RAW 
   --auto-print --meter-mode center --color-head-strength 0.85 \
   --output out/master.tif
 ```
+
+To simulate a **16mm** or **Super 16mm** motion-picture frame from the same source, pass `--format 16mm --gate-crop` (or `--format super16 --gate-crop`); this scales emulsion gate geometry to `10.26×7.49 mm` (or `12.52×7.41 mm`) and raises default telecine scan density to `320` (`300`) `px/mm`, organically producing 3× larger silver/dye grain clouds and proportionally broader halation without artificial post-sharpening or grain overlays.
 
 - **HDR RAW stack (`--input a.dng b.dng c.dng`)**: Measures super-white highlights directly rather than extrapolating clipped cores (for a single RAW file, pass `--input photo.dng`, which also auto-reads EXIF `ExposureTime` for reciprocity).
 - **8-band depth-resolved spectral transport (`--spectral`)**: Runs Cauchy-dispersive multi-bounce Fresnel halation + pressure-plate bounce with exact 2D Bessel-$I_0$ emulsion scatter, bottom-up halation re-entry, wavelength-dependent base absorption, and sharp yellow-filter cutoff across 400–680 nm (already enabled by default on `gold200`, `cinestill800t`, `ektar100`, and `hp5`).
@@ -94,12 +99,15 @@ For maximum physical fidelity on a real camera photo, combine bracketed HDR RAW 
 - `--spectral` / `--no-spectral`: Force-enable or disable 8-band (`400–680 nm`) optical transport & projection.
 - `--profile <PATH>`: Custom TOML film profile (overrides `--stock` and built-in presets).
 - `--crop x,y,w,h`: Physical crop rectangle on the film plane in millimeters.
-- `--px-per-mm <F32>`: Output scan resolution (default `150.0`).
+- `--format <35mm|half-frame|super16|16mm|6x7>`: Physical film gate geometry (`16mm` = `10.26×7.49 mm`, `super16` = `12.52×7.41 mm`), scaling real crystal grain size and halation to the format and setting format-appropriate telecine scan density (`320 px/mm` for 16mm, `300 px/mm` for Super 16, `150 px/mm` for 35mm).
+- `--gate-crop`: Center-crop the input image to the exact aspect ratio of `--format`.
+- `--px-per-mm <F32>`: Output scan resolution override in pixels per millimeter (defaults by `--format`, `150.0` for 35mm).
 - `--exposure <EV>`: Camera exposure adjustment in stops.
-- `--print-exposure <LOG10>`: Override print paper exposure offset.
-- `--auto-print`: Automatically meter negative transmittance and solve print exposure & RA-4 color-head filtration.
+- `--print-exposure <LOG10>`: Override print paper exposure offset (or additive trim with `--auto-print`).
+- `--auto-print`: Automatically meter negative transmittance and solve print exposure & RA-4 color-head filtration (anchored so clear film base `D_min` reaches deep paper black).
 - `--meter-mode <center|average|spot>`: Metering weighting mode for `--auto-print` (default `center`).
 - `--meter-target <F32>`: Target midtone print reflectance for `--auto-print` (default `0.18`).
+- `--black-floor <F32>`: Maximum linear print reflectance allowed for clear unexposed film base `D_min` during `--auto-print` (default `0.003`; set `0.0` for unanchored metering).
 - `--color-head-strength <F32>`: Blend between neutral gray color-head filtration (`1.0`, default) and stock base offset (`0.0`).
 - `--halation-strength <F32>`: Multiplier on the Fresnel halation kernel (default `1.0`).
 - `--shutter-s <F32>`: Physical shutter duration in seconds for Kron–Halm reciprocity law failure (overrides RAW EXIF `ExposureTime`).
@@ -114,7 +122,7 @@ For maximum physical fidelity on a real camera photo, combine bracketed HDR RAW 
 
 ## Verification & Apple M1 Performance
 
-Run lints and tests (all 35 unit, CPU/GPU parity, FFT, multi-bounce Fresnel, Bayer, DIR/Eberhard, reciprocity/solarization, mask-bleaching, spectral readout, metrology, and Williams–Clapper/flare tests):
+Run lints and tests (all 36 unit, CPU/GPU parity, FFT, multi-bounce Fresnel, Bayer, DIR/Eberhard, reciprocity/solarization, mask-bleaching, spectral readout, format/black-point, metrology, and Williams–Clapper/flare tests):
 
 ```sh
 DEVELOPER_DIR=/Library/Developer/CommandLineTools cargo clippy --all-targets -- -D warnings
@@ -147,7 +155,7 @@ The current pipeline covers raw Bayer PSF splatting, bracketed HDR merging, 8-ba
 ### 4. Illumination NA, Paper Optical Physics & Formats
 - **Illumination NA & Grain-Size Callier $Q(D, \text{NA})$** (`src/shaders/`): Distinguish collimated condenser enlargers from diffused integrating-sphere scanners using grain-size- and numerical-aperture-dependent Callier curves.
 - **Paper Turbidity, OBA Fluorescence & Split-Grade B&W Paper** (`src/readout.rs`): Complement Williams–Clapper internal reflection and CIE XYZ colorimetry with paper optical turbidity, optical brightener (OBA) UV fluorescence, and dual-emulsion split-grade variable-contrast (multigrade) B&W paper.
-- **Inverse Datasheet Fitting, Formats & Mechanical Effects** (`src/metrology.rs`, `profiles/`): Add automated parameter optimization directly against published Kodak/Ilford sensitometry, RMS granularity, and MTF datasheets; add medium/large-format geometries (`120` 6×4.5/6×6/6×7, `4×5`), film-plane curl/defocus, frame-edge rebate/sprocket halation, and thermal aging base fog.
+- **Inverse Datasheet Fitting, Large Formats & Mechanical Effects** (`src/metrology.rs`, `profiles/`): Add automated parameter optimization directly against published Kodak/Ilford sensitometry, RMS granularity, and MTF datasheets; extend format geometry to large format (`4×5`) and `120` 6×4.5/6×6 alongside camera film-plane curl/defocus, frame-edge rebate/sprocket halation, and thermal aging base fog.
 
 ### 5. Extended RAW & Backend Engineering
 - **Extended RAW & Zero-Copy Metal Backend**: Add an optional `libraw` feature flag for proprietary compressed RAW formats not yet decoded by `rawler` (e.g., Nikon HE/HE*), and optionally an `objc2-metal` zero-copy shared-memory backend behind `FilmTileEngine` / `ColorFilmTileEngine` to further reduce per-tile readback latency.

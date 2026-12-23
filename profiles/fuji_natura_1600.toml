@@ -1,0 +1,261 @@
+name = "Fuji Natura 1600 Color Negative (High-Speed 4th-Layer C-41)"
+mode = "color_negative"
+frame_width_mm = 36.0
+frame_height_mm = 24.0
+base_d_min = 0.19
+base_d_min_rgb = [0.19, 0.50, 0.79]
+yellow_filter_od_rgb = [0.02, 0.06, 1.78]
+texel_um = 0.75
+packing_exclusion = 0.20
+
+[scanner]
+psf_sigma_um = 3.7
+veiling_flare = 0.012
+callier_q = 1.03
+callier_saturation = 0.20
+flare_sigma_mm = 1.2
+
+[mask]
+enabled = true
+cyan_mask_g = 0.31
+cyan_mask_b = 0.25
+magenta_mask_b = 0.33
+bleach_rate_c = 0.14
+bleach_rate_m = 0.13
+
+[reciprocity]
+enabled = true
+optimal_flux = 2000.0
+lirf_exponent = 0.23
+hirf_exponent = 0.08
+lirf_exponent_rgb = [0.20, 0.23, 0.27]
+hirf_exponent_rgb = [0.07, 0.08, 0.09]
+
+[paper]
+d_min = 0.045
+d_max = 2.14
+gamma = 2.08
+exposure_offset = 0.85
+h_mid = 0.0
+gamma_rgb = [2.06, 2.10, 2.02]
+exposure_offset_rgb = [0.94, 1.25, 1.53]
+hd_log_h = [-1.20, -0.85, -0.55, -0.35, -0.15, 0.00, 0.15, 0.35, 0.60, 0.90, 1.25]
+hd_density_rgb = [
+    [0.045, 0.07, 0.14, 0.30, 0.68, 1.08, 1.46, 1.80, 2.03, 2.11, 2.14],
+    [0.045, 0.07, 0.14, 0.31, 0.69, 1.09, 1.48, 1.82, 2.04, 2.11, 2.14],
+    [0.045, 0.08, 0.15, 0.31, 0.68, 1.07, 1.45, 1.79, 2.02, 2.10, 2.14],
+]
+
+[bayer]
+lens_psf_core_px = 0.85
+lens_psf_wing_px = 1.70
+lens_psf_wing_weight = 0.15
+clip_threshold = 0.985
+max_recovery_stops = 5.0
+white_irradiance = 128.0
+
+[optics]
+enabled = true
+turbidity_sigma_um = [22.0, 14.0, 7.5]
+turbidity_weight = [0.24, 0.17, 0.10]
+base_thickness_um = 128.0
+base_ior = 1.50
+base_absorption_per_mm = 1.45
+emulsion_scatter_um = 17.5
+halation_strength_rgb = [0.26, 0.05, 0.008]
+max_kernel_radius_mm = 1.2
+spectral_weights_rgb = [0.35, 0.45, 0.20]
+
+[chemistry]
+enabled = true
+chem_bin_um = 2.0
+dir_diffusion_sigma_um = 14.5
+exhaustion_strength = 0.36
+discrete_crystals = true
+coupler_depletion_strength = 0.06
+dye_diffusion_sigma_um = [1.40, 1.05, 1.75]
+grain_coupling = 0.78
+grain_clumping = 0.105
+dir_matrix = [
+    [1.00, 0.24, 0.04],
+    [0.22, 1.00, 0.20],
+    [0.06, 0.22, 1.00],
+]
+
+[spectral]
+enabled = true
+base_cauchy_b_nm2 = 5500.0
+base_absorption_8 = [2.4, 2.0, 1.7, 1.5, 1.35, 1.15, 0.95, 0.85]
+halation_strength_8 = [0.004, 0.008, 0.015, 0.032, 0.085, 0.18, 0.26, 0.31]
+turbidity_sigma_8 = [6.0, 7.5, 10.5, 14.0, 17.0, 19.5, 22.0, 24.0]
+turbidity_weight_8 = [0.09, 0.10, 0.13, 0.17, 0.19, 0.22, 0.24, 0.26]
+yellow_filter_od_8 = [2.20, 2.00, 1.08, 0.13, 0.04, 0.015, 0.01, 0.01]
+sens_r_8 = [0.14, 0.22, 0.15, 0.06, 0.12, 0.33, 0.45, 0.10]
+sens_g_8 = [0.14, 0.25, 0.22, 0.60, 0.50, 0.04, 0.005, 0.00]
+sens_b_8 = [0.24, 0.47, 0.25, 0.04, 0.00, 0.00, 0.00, 0.00]
+
+# Physical top-to-bottom coating order (Fuji Superia Natura 1600):
+# 1. Blue-sensitive / Yellow dye-forming sublayers (top, above yellow filter)
+[[sublayers]]
+name = "blue_fast"
+color_layer = 2
+receives_yellow_filter = false
+spectral_sensitivity_rgb = [0.01, 0.05, 0.94]
+dye_density_rgb = [0.02, 0.03, 1.00]
+density_per_um2 = 0.68
+cell_size_um = 3.20
+radius_median_um = 0.820
+radius_sigma_ln = 0.340
+clump_radius_scale = 2.30
+quantum_efficiency = 0.34
+sensitivity_gain = 1.55
+activation_threshold = 3
+fog_probability = 0.005
+peak_density = 0.145
+unexposed_shielding_od = 0.150
+
+[[sublayers]]
+name = "blue_medium"
+color_layer = 2
+receives_yellow_filter = false
+spectral_sensitivity_rgb = [0.01, 0.05, 0.94]
+dye_density_rgb = [0.02, 0.03, 1.00]
+density_per_um2 = 1.75
+cell_size_um = 2.00
+radius_median_um = 0.440
+radius_sigma_ln = 0.280
+clump_radius_scale = 2.45
+quantum_efficiency = 0.31
+sensitivity_gain = 1.45
+activation_threshold = 4
+fog_probability = 0.0025
+peak_density = 0.245
+unexposed_shielding_od = 0.110
+
+[[sublayers]]
+name = "blue_slow"
+color_layer = 2
+receives_yellow_filter = false
+spectral_sensitivity_rgb = [0.01, 0.05, 0.94]
+dye_density_rgb = [0.02, 0.03, 1.00]
+density_per_um2 = 4.40
+cell_size_um = 1.35
+radius_median_um = 0.235
+radius_sigma_ln = 0.220
+clump_radius_scale = 2.75
+quantum_efficiency = 0.28
+sensitivity_gain = 1.65
+activation_threshold = 5
+fog_probability = 0.0012
+peak_density = 0.380
+unexposed_shielding_od = 0.065
+
+# 2. Green-sensitive / Magenta dye-forming sublayers (below yellow filter)
+[[sublayers]]
+name = "green_fast"
+color_layer = 1
+receives_yellow_filter = true
+spectral_sensitivity_rgb = [0.05, 0.90, 0.35]
+dye_density_rgb = [0.03, 1.00, 0.04]
+density_per_um2 = 0.68
+cell_size_um = 3.20
+radius_median_um = 0.790
+radius_sigma_ln = 0.340
+clump_radius_scale = 2.18
+quantum_efficiency = 0.34
+sensitivity_gain = 2.10
+activation_threshold = 3
+fog_probability = 0.005
+peak_density = 0.215
+unexposed_shielding_od = 0.135
+
+[[sublayers]]
+name = "green_medium"
+color_layer = 1
+receives_yellow_filter = true
+spectral_sensitivity_rgb = [0.05, 0.90, 0.35]
+dye_density_rgb = [0.03, 1.00, 0.04]
+density_per_um2 = 1.75
+cell_size_um = 2.00
+radius_median_um = 0.420
+radius_sigma_ln = 0.280
+clump_radius_scale = 2.32
+quantum_efficiency = 0.31
+sensitivity_gain = 1.95
+activation_threshold = 4
+fog_probability = 0.0025
+peak_density = 0.345
+unexposed_shielding_od = 0.092
+
+[[sublayers]]
+name = "green_slow"
+color_layer = 1
+receives_yellow_filter = true
+spectral_sensitivity_rgb = [0.05, 0.90, 0.35]
+dye_density_rgb = [0.03, 1.00, 0.04]
+density_per_um2 = 4.40
+cell_size_um = 1.35
+radius_median_um = 0.230
+radius_sigma_ln = 0.220
+clump_radius_scale = 2.60
+quantum_efficiency = 0.28
+sensitivity_gain = 2.05
+activation_threshold = 5
+fog_probability = 0.0012
+peak_density = 0.460
+unexposed_shielding_od = 0.055
+
+# 3. Red-sensitive / Cyan dye-forming sublayers (bottom, below yellow filter & green)
+[[sublayers]]
+name = "red_fast"
+color_layer = 0
+receives_yellow_filter = true
+spectral_sensitivity_rgb = [0.91, 0.08, 0.28]
+dye_density_rgb = [1.00, 0.04, 0.02]
+density_per_um2 = 0.68
+cell_size_um = 3.20
+radius_median_um = 0.800
+radius_sigma_ln = 0.340
+clump_radius_scale = 2.25
+quantum_efficiency = 0.33
+sensitivity_gain = 2.55
+activation_threshold = 3
+fog_probability = 0.005
+peak_density = 0.175
+unexposed_shielding_od = 0.105
+
+[[sublayers]]
+name = "red_medium"
+color_layer = 0
+receives_yellow_filter = true
+spectral_sensitivity_rgb = [0.91, 0.08, 0.28]
+dye_density_rgb = [1.00, 0.04, 0.02]
+density_per_um2 = 1.75
+cell_size_um = 2.00
+radius_median_um = 0.430
+radius_sigma_ln = 0.280
+clump_radius_scale = 2.40
+quantum_efficiency = 0.30
+sensitivity_gain = 2.35
+activation_threshold = 4
+fog_probability = 0.0025
+peak_density = 0.285
+unexposed_shielding_od = 0.068
+
+[[sublayers]]
+name = "red_slow"
+color_layer = 0
+receives_yellow_filter = true
+spectral_sensitivity_rgb = [0.91, 0.08, 0.28]
+dye_density_rgb = [1.00, 0.04, 0.02]
+density_per_um2 = 4.40
+cell_size_um = 1.35
+radius_median_um = 0.232
+radius_sigma_ln = 0.220
+clump_radius_scale = 2.70
+quantum_efficiency = 0.27
+sensitivity_gain = 2.45
+activation_threshold = 5
+fog_probability = 0.0012
+peak_density = 0.405
+unexposed_shielding_od = 0.0

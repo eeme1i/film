@@ -6,7 +6,7 @@ base_d_min = 0.16
 base_d_min_rgb = [0.16, 0.46, 0.74]
 yellow_filter_od_rgb = [0.02, 0.06, 1.80]
 texel_um = 0.75
-packing_exclusion = 0.70
+packing_exclusion = 0.35
 
 [scanner]
 psf_sigma_um = 3.5
@@ -38,7 +38,7 @@ gamma = 2.28
 exposure_offset = 0.85
 h_mid = 0.0
 gamma_rgb = [2.25, 2.30, 2.20]
-exposure_offset_rgb = [0.50, 0.79, 1.09]
+exposure_offset_rgb = [0.68, 0.97, 1.27]
 
 [bayer]
 lens_psf_core_px = 0.85
@@ -66,7 +66,10 @@ chem_bin_um = 2.0
 dir_diffusion_sigma_um = 14.0
 exhaustion_strength = 0.38
 discrete_crystals = true
-coupler_depletion_strength = 0.22
+coupler_depletion_strength = 0.06
+dye_diffusion_sigma_um = [1.15, 0.85, 1.45]
+grain_coupling = 0.84
+grain_clumping = 0.055
 dir_matrix = [
     [1.00, 0.20, 0.05],
     [0.18, 1.00, 0.18],
@@ -81,17 +84,17 @@ color_layer = 2
 receives_yellow_filter = false
 spectral_sensitivity_rgb = [0.01, 0.05, 0.94]
 dye_density_rgb = [0.02, 0.03, 1.00]
-density_per_um2 = 0.95
-cell_size_um = 2.5
-radius_median_um = 0.67
-radius_sigma_ln = 0.33
-clump_radius_scale = 3.6
+density_per_um2 = 1.65
+cell_size_um = 2.25
+radius_median_um = 0.563
+radius_sigma_ln = 0.270
+clump_radius_scale = 2.25
 quantum_efficiency = 0.30
-sensitivity_gain = 1.35
+sensitivity_gain = 1.912
 activation_threshold = 4
 fog_probability = 0.002
-peak_density = 0.074
-unexposed_shielding_od = 0.14
+peak_density = 0.1378
+unexposed_shielding_od = 0.1227
 
 [[sublayers]]
 name = "blue_medium"
@@ -99,17 +102,17 @@ color_layer = 2
 receives_yellow_filter = false
 spectral_sensitivity_rgb = [0.01, 0.05, 0.94]
 dye_density_rgb = [0.02, 0.03, 1.00]
-density_per_um2 = 2.4
-cell_size_um = 1.6
-radius_median_um = 0.36
-radius_sigma_ln = 0.28
-clump_radius_scale = 3.9
+density_per_um2 = 3.60
+cell_size_um = 1.50
+radius_median_um = 0.313
+radius_sigma_ln = 0.230
+clump_radius_scale = 2.45
 quantum_efficiency = 0.28
-sensitivity_gain = 1.38
+sensitivity_gain = 1.826
 activation_threshold = 4
 fog_probability = 0.001
-peak_density = 0.106
-unexposed_shielding_od = 0.10
+peak_density = 0.2453
+unexposed_shielding_od = 0.0928
 
 [[sublayers]]
 name = "blue_slow"
@@ -117,17 +120,17 @@ color_layer = 2
 receives_yellow_filter = false
 spectral_sensitivity_rgb = [0.01, 0.05, 0.94]
 dye_density_rgb = [0.02, 0.03, 1.00]
-density_per_um2 = 5.8
-cell_size_um = 1.0
-radius_median_um = 0.20
-radius_sigma_ln = 0.22
-clump_radius_scale = 4.25
+density_per_um2 = 7.20
+cell_size_um = 1.15
+radius_median_um = 0.184
+radius_sigma_ln = 0.190
+clump_radius_scale = 2.70
 quantum_efficiency = 0.25
-sensitivity_gain = 1.65
+sensitivity_gain = 1.949
 activation_threshold = 5
 fog_probability = 0.0005
-peak_density = 0.158
-unexposed_shielding_od = 0.06
+peak_density = 0.4148
+unexposed_shielding_od = 0.0585
 
 # 2. Green-sensitive / Magenta dye-forming sublayers (below yellow filter)
 [[sublayers]]
@@ -136,17 +139,17 @@ color_layer = 1
 receives_yellow_filter = true
 spectral_sensitivity_rgb = [0.05, 0.90, 0.35]
 dye_density_rgb = [0.03, 1.00, 0.04]
-density_per_um2 = 1.05
-cell_size_um = 2.5
-radius_median_um = 0.63
-radius_sigma_ln = 0.30
-clump_radius_scale = 3.7
+density_per_um2 = 1.65
+cell_size_um = 2.25
+radius_median_um = 0.529
+radius_sigma_ln = 0.270
+clump_radius_scale = 2.10
 quantum_efficiency = 0.30
-sensitivity_gain = 1.75
+sensitivity_gain = 2.482
 activation_threshold = 4
 fog_probability = 0.002
-peak_density = 0.076
-unexposed_shielding_od = 0.12
+peak_density = 0.1989
+unexposed_shielding_od = 0.1121
 
 [[sublayers]]
 name = "green_medium"
@@ -154,17 +157,17 @@ color_layer = 1
 receives_yellow_filter = true
 spectral_sensitivity_rgb = [0.05, 0.90, 0.35]
 dye_density_rgb = [0.03, 1.00, 0.04]
-density_per_um2 = 2.6
-cell_size_um = 1.6
-radius_median_um = 0.34
-radius_sigma_ln = 0.26
-clump_radius_scale = 4.0
+density_per_um2 = 3.60
+cell_size_um = 1.50
+radius_median_um = 0.296
+radius_sigma_ln = 0.230
+clump_radius_scale = 2.30
 quantum_efficiency = 0.28
-sensitivity_gain = 1.72
+sensitivity_gain = 2.269
 activation_threshold = 4
 fog_probability = 0.001
-peak_density = 0.112
-unexposed_shielding_od = 0.08
+peak_density = 0.3452
+unexposed_shielding_od = 0.0785
 
 [[sublayers]]
 name = "green_slow"
@@ -172,17 +175,17 @@ color_layer = 1
 receives_yellow_filter = true
 spectral_sensitivity_rgb = [0.05, 0.90, 0.35]
 dye_density_rgb = [0.03, 1.00, 0.04]
-density_per_um2 = 6.2
-cell_size_um = 1.0
-radius_median_um = 0.20
-radius_sigma_ln = 0.21
-clump_radius_scale = 4.2
+density_per_um2 = 7.20
+cell_size_um = 1.15
+radius_median_um = 0.184
+radius_sigma_ln = 0.190
+clump_radius_scale = 2.55
 quantum_efficiency = 0.25
-sensitivity_gain = 1.92
+sensitivity_gain = 2.268
 activation_threshold = 5
 fog_probability = 0.0005
-peak_density = 0.162
-unexposed_shielding_od = 0.05
+peak_density = 0.5038
+unexposed_shielding_od = 0.0516
 
 # 3. Red-sensitive / Cyan dye-forming sublayers (bottom, below yellow filter & green)
 [[sublayers]]
@@ -191,17 +194,17 @@ color_layer = 0
 receives_yellow_filter = true
 spectral_sensitivity_rgb = [0.92, 0.07, 0.28]
 dye_density_rgb = [1.00, 0.04, 0.02]
-density_per_um2 = 1.0
-cell_size_um = 2.5
-radius_median_um = 0.65
-radius_sigma_ln = 0.32
-clump_radius_scale = 3.7
+density_per_um2 = 1.65
+cell_size_um = 2.25
+radius_median_um = 0.546
+radius_sigma_ln = 0.270
+clump_radius_scale = 2.20
 quantum_efficiency = 0.30
-sensitivity_gain = 2.12
+sensitivity_gain = 3.005
 activation_threshold = 4
 fog_probability = 0.002
-peak_density = 0.074
-unexposed_shielding_od = 0.10
+peak_density = 0.1610
+unexposed_shielding_od = 0.0911
 
 [[sublayers]]
 name = "red_medium"
@@ -209,17 +212,17 @@ color_layer = 0
 receives_yellow_filter = true
 spectral_sensitivity_rgb = [0.92, 0.07, 0.28]
 dye_density_rgb = [1.00, 0.04, 0.02]
-density_per_um2 = 2.5
-cell_size_um = 1.6
-radius_median_um = 0.35
-radius_sigma_ln = 0.28
-clump_radius_scale = 4.0
+density_per_um2 = 3.60
+cell_size_um = 1.50
+radius_median_um = 0.304
+radius_sigma_ln = 0.230
+clump_radius_scale = 2.40
 quantum_efficiency = 0.28
-sensitivity_gain = 2.08
+sensitivity_gain = 2.757
 activation_threshold = 4
 fog_probability = 0.001
-peak_density = 0.108
-unexposed_shielding_od = 0.06
+peak_density = 0.2857
+unexposed_shielding_od = 0.0581
 
 [[sublayers]]
 name = "red_slow"
@@ -227,16 +230,16 @@ color_layer = 0
 receives_yellow_filter = true
 spectral_sensitivity_rgb = [0.92, 0.07, 0.28]
 dye_density_rgb = [1.00, 0.04, 0.02]
-density_per_um2 = 6.0
-cell_size_um = 1.0
-radius_median_um = 0.20
-radius_sigma_ln = 0.22
-clump_radius_scale = 4.25
+density_per_um2 = 7.20
+cell_size_um = 1.15
+radius_median_um = 0.184
+radius_sigma_ln = 0.190
+clump_radius_scale = 2.65
 quantum_efficiency = 0.25
-sensitivity_gain = 2.32
+sensitivity_gain = 2.741
 activation_threshold = 5
 fog_probability = 0.0005
-peak_density = 0.160
+peak_density = 0.4517
 unexposed_shielding_od = 0.0
 
 [spectral]

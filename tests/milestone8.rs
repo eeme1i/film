@@ -8,8 +8,11 @@ use film::metrology::{
     measure_hd_curve, measure_knife_edge_mtf, measure_selwyn_rms_granularity,
 };
 use film::optical::{apply_spectral_optical_transport, build_fresnel_halation_kernel_full};
-use film::profile::{FilmProfile, FilmStock, ReadoutMode};
-use film::readout::{apply_print_paper_rgb_offsets, paper_spectral_densities_to_srgb};
+use film::profile::{FilmFormat, FilmProfile, FilmStock, ReadoutMode};
+use film::readout::{
+    AutoMeterConfig, MeterMode, apply_print_paper_rgb_offsets, apply_veiling_flare_rgb_spatial,
+    paper_spectral_densities_to_srgb, solve_auto_print_exposure_rgb,
+};
 use film::scene::{IrradianceField, RgbIrradianceField};
 use film::spectral::{NUM_SPECTRAL_BANDS, SpectralIrradianceField};
 use film::tiling::{CropRect, RenderConfig, plan_tiles, render_tiled, render_tiled_color};
@@ -554,4 +557,977 @@ fn sensitometry_metrology_hd_curve() {
     assert!(metrics.d_max > metrics.d_min + 0.50);
     assert!(metrics.log_h_speed_point.is_some());
     assert!(metrics.contrast_index > 0.25 && metrics.contrast_index < 1.5);
+}
+
+#[test]
+fn sixteen_mm_format_and_low_key_auto_print_black_point() {
+    let cine_base = FilmProfile::from_stock(FilmStock::Cinestill800t).expect("cinestill");
+
+    // 1. FilmFormat geometry, scanner NA cap, and authentic 16mm vs 35mm grain scaling
+    let mut prof_35 = cine_base.clone();
+    FilmFormat::Mm35.apply_to_profile(&mut prof_35);
+    prof_35.validate().expect("35mm validate");
+    assert_eq!(FilmFormat::Mm35.gate_mm(), (36.0, 24.0));
+
+    let mut prof_16 = cine_base.clone();
+    FilmFormat::Mm16.apply_to_profile(&mut prof_16);
+    prof_16.validate().expect("16mm validate");
+    assert_eq!(FilmFormat::Mm16.gate_mm(), (10.26, 7.49));
+    assert!(prof_16.scanner.psf_sigma_um <= 2.2);
+
+    let mut prof_s16 = cine_base.clone();
+    FilmFormat::Super16.apply_to_profile(&mut prof_s16);
+    prof_s16.validate().expect("s16 validate");
+    assert_eq!(FilmFormat::Super16.gate_mm(), (12.52, 7.41));
+
+    // Compare frame-relative 96x96 patch spanning 1/50th of gate width
+    let mut color_gpu = ColorWgpuTileEngine::new().expect("wgpu color");
+    let measure_patch_rel_std = |engine: &mut ColorWgpuTileEngine, prof: &FilmProfile| -> f32 {
+        let patch_w_mm = prof.frame_width_mm / 50.0;
+        let px_per_mm = 96.0 / patch_w_mm;
+        let scene = RgbIrradianceField::new(
+            64,
+            64,
+            patch_w_mm,
+            patch_w_mm,
+            vec![24.0f32; 64 * 64],
+            vec![24.0f32; 64 * 64],
+            vec![24.0f32; 64 * 64],
+        )
+        .expect("flat");
+        let neg = render_tiled_color(
+            engine,
+            &scene,
+            prof,
+            RenderConfig {
+                crop: CropRect {
+                    x_mm: 0.0,
+                    y_mm: 0.0,
+                    w_mm: patch_w_mm,
+                    h_mm: patch_w_mm,
+                },
+                px_per_mm,
+                tile_core_um: 512.0,
+                exposure_scale: 1.0,
+                seed: 19,
+                verbose: false,
+            },
+        )
+        .expect("patch render");
+        let mut s = 0.0f64;
+        let mut s2 = 0.0f64;
+        let mut cnt = 0usize;
+        for y in 8..(neg.height - 8) {
+            for x in 8..(neg.width - 8) {
+                let g = neg.transmittance[(y * neg.width + x) as usize][1] as f64;
+                s += g;
+                s2 += g * g;
+                cnt += 1;
+            }
+        }
+        let mean = s / (cnt as f64);
+        let std = (s2 / (cnt as f64) - mean * mean).max(0.0).sqrt();
+        (std / mean.max(1e-6)) as f32
+    };
+    let grain_35 = measure_patch_rel_std(&mut color_gpu, &prof_35);
+    let grain_16 = measure_patch_rel_std(&mut color_gpu, &prof_16);
+    eprintln!("Frame-relative grain rel_std -> 35mm={grain_35:.4}, 16mm={grain_16:.4}");
+    assert!(
+        grain_16 > grain_35 * 1.5,
+        "expected 16mm gate to exhibit >1.5x frame-relative grain: 16mm={grain_16} vs 35mm={grain_35}"
+    );
+
+    // 2. Low-key scene auto-print black-point anchoring prevents lifted hazy shadows
+    let mut low_key_prof = cine_base;
+    low_key_prof.paper.williams_clapper = true;
+    low_key_prof.paper.spectral_colorimetry = true;
+
+    let lw = 128u32;
+    let lh = 96u32;
+    let mut r = vec![0.02f32; (lw * lh) as usize];
+    let mut g = vec![0.02f32; (lw * lh) as usize];
+    let mut b = vec![0.03f32; (lw * lh) as usize];
+    for y in 0..24u32 {
+        for x in 0..lw {
+            let idx = (y * lw + x) as usize;
+            r[idx] = 28.0;
+            g[idx] = 36.0;
+            b[idx] = 56.0;
+        }
+    }
+    let scene_lk = RgbIrradianceField::new(lw, lh, 0.512, 0.384, r, g, b).expect("low key");
+    let neg_lk = render_tiled_color(
+        &mut color_gpu,
+        &scene_lk,
+        &low_key_prof,
+        RenderConfig {
+            crop: CropRect {
+                x_mm: 0.0,
+                y_mm: 0.0,
+                w_mm: 0.512,
+                h_mm: 0.384,
+            },
+            px_per_mm: 250.0,
+            tile_core_um: 512.0,
+            exposure_scale: 1.0,
+            seed: 42,
+            verbose: false,
+        },
+    )
+    .expect("low key neg");
+    let flared = apply_veiling_flare_rgb_spatial(
+        &neg_lk.transmittance,
+        neg_lk.width,
+        neg_lk.height,
+        250.0,
+        low_key_prof.scanner.veiling_flare,
+        low_key_prof.scanner.flare_sigma_mm,
+    );
+
+    let off_unanchored = solve_auto_print_exposure_rgb(
+        &flared,
+        neg_lk.width,
+        neg_lk.height,
+        &low_key_prof.paper,
+        AutoMeterConfig {
+            mode: MeterMode::Center,
+            target_reflectance: 0.18,
+            color_head_strength: 0.0,
+            base_d_min_rgb: None,
+            base_black_floor: 0.0,
+        },
+    );
+    let off_anchored = solve_auto_print_exposure_rgb(
+        &flared,
+        neg_lk.width,
+        neg_lk.height,
+        &low_key_prof.paper,
+        AutoMeterConfig {
+            mode: MeterMode::Center,
+            target_reflectance: 0.18,
+            color_head_strength: 0.0,
+            base_d_min_rgb: Some(low_key_prof.effective_base_d_min_rgb()),
+            base_black_floor: 0.003,
+        },
+    );
+    let print_unanchored =
+        apply_print_paper_rgb_offsets(&flared, &low_key_prof.paper, off_unanchored);
+    let print_anchored =
+        apply_print_paper_rgb_offsets(&flared, &low_key_prof.paper, off_anchored);
+
+    let box_mean_rgb = |buf: &[[f32; 3]], x0: u32, y0: u32, x1: u32, y1: u32| -> [f32; 3] {
+        let mut sum = [0.0f64; 3];
+        let mut cnt = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let px = buf[(y * neg_lk.width + x) as usize];
+                for c in 0..3 {
+                    sum[c] += px[c] as f64;
+                }
+                cnt += 1;
+            }
+        }
+        [
+            (sum[0] / cnt as f64) as f32,
+            (sum[1] / cnt as f64) as f32,
+            (sum[2] / cnt as f64) as f32,
+        ]
+    };
+
+    let shadow_unanc = box_mean_rgb(&print_unanchored, 16, 48, 112, 88);
+    let shadow_anc = box_mean_rgb(&print_anchored, 16, 48, 112, 88);
+    let sky_anc = box_mean_rgb(&print_anchored, 16, 4, 112, 20);
+    eprintln!(
+        "Low-key shadow linear RGB -> unanchored={shadow_unanc:?}, anchored={shadow_anc:?}, sky={sky_anc:?}"
+    );
+    assert!(
+        shadow_unanc[2] > 0.02,
+        "expected unanchored center meter on dark scene to lift shadow haze: {shadow_unanc:?}"
+    );
+    assert!(
+        shadow_anc[0] < 0.006 && shadow_anc[1] < 0.006 && shadow_anc[2] < 0.006,
+        "expected film-base black-point anchor to keep deep blacks < 0.006 linear: {shadow_anc:?}"
+    );
+    assert!(
+        sky_anc[2] > sky_anc[0] && sky_anc[1] > 0.05,
+        "expected twilight sky to retain cool cast and separation: {sky_anc:?}"
+    );
+
+    // 3. Highlight dynamic range + Williams-Clapper latitude check:
+    //    bright highlights reach luminous paper white (> 0.50 linear / > 0.73 sRGB) while unexposed shadows stay < 0.006.
+    let mut hr = vec![0.0f32; (lw * lh) as usize];
+    let mut hg = vec![0.0f32; (lw * lh) as usize];
+    let mut hb = vec![0.0f32; (lw * lh) as usize];
+    for y in 0..32u32 {
+        for x in 0..lw {
+            let idx = (y * lw + x) as usize;
+            hr[idx] = 120.0;
+            hg[idx] = 150.0;
+            hb[idx] = 200.0;
+        }
+    }
+    for y in 32..64u32 {
+        for x in 0..lw {
+            let idx = (y * lw + x) as usize;
+            hr[idx] = 12.0;
+            hg[idx] = 14.0;
+            hb[idx] = 18.0;
+        }
+    }
+    let scene_hl = RgbIrradianceField::new(lw, lh, 0.512, 0.384, hr, hg, hb).expect("highlight scene");
+    let neg_hl = render_tiled_color(
+        &mut color_gpu,
+        &scene_hl,
+        &low_key_prof,
+        RenderConfig {
+            crop: CropRect {
+                x_mm: 0.0,
+                y_mm: 0.0,
+                w_mm: 0.512,
+                h_mm: 0.384,
+            },
+            px_per_mm: 250.0,
+            tile_core_um: 512.0,
+            exposure_scale: 1.0,
+            seed: 42,
+            verbose: false,
+        },
+    )
+    .expect("highlight neg");
+    let flared_hl = apply_veiling_flare_rgb_spatial(
+        &neg_hl.transmittance,
+        neg_hl.width,
+        neg_hl.height,
+        250.0,
+        low_key_prof.scanner.veiling_flare,
+        low_key_prof.scanner.flare_sigma_mm,
+    );
+    let off_hl = solve_auto_print_exposure_rgb(
+        &flared_hl,
+        neg_hl.width,
+        neg_hl.height,
+        &low_key_prof.paper,
+        AutoMeterConfig {
+            mode: MeterMode::Center,
+            target_reflectance: 0.18,
+            color_head_strength: 0.0,
+            base_d_min_rgb: Some(low_key_prof.effective_base_d_min_rgb()),
+            base_black_floor: 0.003,
+        },
+    );
+    let print_hl = apply_print_paper_rgb_offsets(&flared_hl, &low_key_prof.paper, off_hl);
+    let hi_patch = box_mean_rgb(&print_hl, 16, 4, 112, 28);
+    let sh_patch = box_mean_rgb(&print_hl, 16, 68, 112, 92);
+    eprintln!("Highlight latitude (WC+spectral) -> shadow={sh_patch:?}, highlight={hi_patch:?}");
+    assert!(
+        sh_patch[0] < 0.006 && sh_patch[1] < 0.006 && sh_patch[2] < 0.006,
+        "expected unexposed shadow < 0.006 linear: {sh_patch:?}"
+    );
+    assert!(
+        hi_patch[0] > 0.50 && hi_patch[1] > 0.55 && hi_patch[2] > 0.60,
+        "expected saturated highlight > [0.50, 0.55, 0.60] linear: {hi_patch:?}"
+    );
+}
+
+#[test]
+fn c41_asymmetric_dye_cloud_diffusion_parity_and_chroma_reduction() {
+    let mut prof_diff = FilmProfile::from_stock(FilmStock::Portra400).expect("portra");
+    FilmFormat::Mm16.apply_to_profile(&mut prof_diff);
+    prof_diff.chemistry.grain_coupling = 0.0;
+    prof_diff.chemistry.grain_clumping = 0.0;
+    prof_diff.chemistry.dye_diffusion_sigma_um = [2.6, 1.05, 3.6];
+    prof_diff.validate().expect("validate portra with dye diffusion");
+
+    let mut prof_nodiff = prof_diff.clone();
+    prof_nodiff.chemistry.dye_diffusion_sigma_um = [0.0, 0.0, 0.0];
+
+    // 1. CPU/GPU parity & 2. Tile-boundary seamlessness on a stepped scene (0.512 x 0.256 mm)
+    let w = 256u32;
+    let h = 128u32;
+    let n = (w * h) as usize;
+    let mut r = vec![0.0f32; n];
+    let mut g = vec![0.0f32; n];
+    let mut b = vec![0.0f32; n];
+    for y in 0..h {
+        for x in 0..w {
+            let v = if x < w / 2 { 6.0 } else { 80.0 };
+            let idx = (y * w + x) as usize;
+            r[idx] = v;
+            g[idx] = v * 0.95;
+            b[idx] = v * 1.05;
+        }
+    }
+    let step_scene = RgbIrradianceField::new(w, h, 0.512, 0.256, r, g, b).expect("step scene");
+    let step_cfg = RenderConfig {
+        crop: CropRect {
+            x_mm: 0.0,
+            y_mm: 0.0,
+            w_mm: 0.512,
+            h_mm: 0.256,
+        },
+        px_per_mm: 250.0,
+        tile_core_um: 512.0,
+        exposure_scale: 1.0,
+        seed: 73,
+        verbose: false,
+    };
+
+    let mut cpu = ColorCpuTileEngine::new();
+    let mut gpu = ColorWgpuTileEngine::new().expect("wgpu color");
+    let out_cpu = render_tiled_color(&mut cpu, &step_scene, &prof_diff, step_cfg).expect("cpu");
+    let out_gpu = render_tiled_color(&mut gpu, &step_scene, &prof_diff, step_cfg).expect("gpu");
+
+    let total_ch = out_cpu.transmittance.len() * 3;
+    let mut err_sum = 0.0f64;
+    let mut err_max = 0.0f32;
+    for (a, b) in out_cpu.transmittance.iter().zip(out_gpu.transmittance.iter()) {
+        for c in 0..3 {
+            let d = (a[c] - b[c]).abs();
+            err_sum += d as f64;
+            err_max = err_max.max(d);
+        }
+    }
+    let mean_err = (err_sum / (total_ch as f64)) as f32;
+    eprintln!(
+        "Asymmetric dye diffusion CPU/GPU parity -> mean={mean_err:.6e}, max={err_max:.6e}, peak_gpu={} MB",
+        gpu.peak_gpu_memory_bytes() / (1024 * 1024)
+    );
+    assert!(
+        mean_err < 5e-5,
+        "dye diffusion CPU/GPU parity mismatch: mean={mean_err}, max={err_max}"
+    );
+    assert!(
+        gpu.peak_gpu_memory_bytes() < 80 * 1024 * 1024,
+        "peak GPU memory exceeded 80 MB: {}",
+        gpu.peak_gpu_memory_bytes()
+    );
+
+    let out_split = render_tiled_color(
+        &mut gpu,
+        &step_scene,
+        &prof_diff,
+        RenderConfig {
+            tile_core_um: 256.0,
+            ..step_cfg
+        },
+    )
+    .expect("split render");
+    let mut seam_sum = 0.0f64;
+    let mut seam_cnt = 0usize;
+    for y in 0..out_gpu.height {
+        for x in 60..68 {
+            let idx = (y * out_gpu.width + x) as usize;
+            for c in 0..3 {
+                seam_sum +=
+                    (out_gpu.transmittance[idx][c] - out_split.transmittance[idx][c]).abs() as f64;
+                seam_cnt += 1;
+            }
+        }
+    }
+    let seam_mean = (seam_sum / (seam_cnt as f64)) as f32;
+    eprintln!("Asymmetric dye diffusion tile seam mean={seam_mean:.6e}");
+    assert!(
+        seam_mean < 5e-5,
+        "dye diffusion tile boundary mismatch: seam_mean={seam_mean}"
+    );
+
+    // 3. Flat neutral mid-gray physics check (E = 24.0, 16mm PSF 2.2 um, 320 px/mm)
+    let fw = 128u32;
+    let fh = 128u32;
+    let fn_px = (fw * fh) as usize;
+    let flat = RgbIrradianceField::new(
+        fw,
+        fh,
+        0.512,
+        0.512,
+        vec![24.0f32; fn_px],
+        vec![24.0f32; fn_px],
+        vec![24.0f32; fn_px],
+    )
+    .expect("flat mid-gray");
+    let flat_cfg = RenderConfig {
+        crop: CropRect {
+            x_mm: 0.0,
+            y_mm: 0.0,
+            w_mm: 0.512,
+            h_mm: 0.512,
+        },
+        px_per_mm: 320.0,
+        tile_core_um: 512.0,
+        exposure_scale: 1.0,
+        seed: 31,
+        verbose: false,
+    };
+
+    let neg_diff = render_tiled_color(&mut gpu, &flat, &prof_diff, flat_cfg).expect("flat diff");
+    let neg_nodiff =
+        render_tiled_color(&mut gpu, &flat, &prof_nodiff, flat_cfg).expect("flat nodiff");
+
+    let analyze_neg = |trans: &[[f32; 3]], w_px: u32, h_px: u32| -> ([f32; 3], [f32; 3], f32) {
+        let mut mean_t = [0.0f64; 3];
+        let mut mean_d = [0.0f64; 3];
+        let mut cnt = 0usize;
+        for y in 8..(h_px - 8) {
+            for x in 8..(w_px - 8) {
+                let px = trans[(y * w_px + x) as usize];
+                for c in 0..3 {
+                    mean_t[c] += px[c] as f64;
+                    mean_d[c] += -(px[c].max(1e-6).log10()) as f64;
+                }
+                cnt += 1;
+            }
+        }
+        for c in 0..3 {
+            mean_t[c] /= cnt as f64;
+            mean_d[c] /= cnt as f64;
+        }
+        let mut var_d = [0.0f64; 3];
+        let mut sum_y = 0.0f64;
+        let mut sum_y2 = 0.0f64;
+        let mut sum_cb = 0.0f64;
+        let mut sum_cb2 = 0.0f64;
+        for y in 8..(h_px - 8) {
+            for x in 8..(w_px - 8) {
+                let px = trans[(y * w_px + x) as usize];
+                let mut d_ch = [0.0f64; 3];
+                for c in 0..3 {
+                    d_ch[c] = -(px[c].max(1e-6).log10()) as f64;
+                    let dd = d_ch[c] - mean_d[c];
+                    var_d[c] += dd * dd;
+                }
+                let yv = 0.2126 * d_ch[0] + 0.7152 * d_ch[1] + 0.0722 * d_ch[2];
+                let cbv = d_ch[2] - yv;
+                sum_y += yv;
+                sum_y2 += yv * yv;
+                sum_cb += cbv;
+                sum_cb2 += cbv * cbv;
+            }
+        }
+        let n_f = cnt as f64;
+        let std_y = (sum_y2 / n_f - (sum_y / n_f).powi(2)).max(1e-12).sqrt();
+        let std_cb = (sum_cb2 / n_f - (sum_cb / n_f).powi(2)).max(0.0).sqrt();
+        (
+            [mean_t[0] as f32, mean_t[1] as f32, mean_t[2] as f32],
+            [
+                (var_d[0] / n_f).sqrt() as f32,
+                (var_d[1] / n_f).sqrt() as f32,
+                (var_d[2] / n_f).sqrt() as f32,
+            ],
+            (std_cb / std_y) as f32,
+        )
+    };
+
+    let (mt_diff, sd_diff, cb_y_diff) =
+        analyze_neg(&neg_diff.transmittance, neg_diff.width, neg_diff.height);
+    let (mt_nodiff, sd_nodiff, cb_y_nodiff) =
+        analyze_neg(&neg_nodiff.transmittance, neg_nodiff.width, neg_nodiff.height);
+    eprintln!(
+        "Asymmetric dye diffusion -> meanT diff={mt_diff:?} vs nodiff={mt_nodiff:?}; stdD diff={sd_diff:?} (Cb/Y={cb_y_diff:.3}) vs nodiff={sd_nodiff:?} (Cb/Y={cb_y_nodiff:.3})"
+    );
+    for c in 0..3 {
+        assert!(
+            mt_diff[c] <= mt_nodiff[c] * 1.01 && mt_diff[c] > mt_nodiff[c] * 0.80,
+            "channel {c} Jensen-shifted mean transmittance out of expected range: diff={}, nodiff={}",
+            mt_diff[c],
+            mt_nodiff[c]
+        );
+    }
+
+    // Verify true dye-mass conservation on interior micron optical density (E[D] conserved)
+    let (_, _, tiles_diff) =
+        plan_tiles(flat_cfg.crop, 320.0, 512.0, &prof_diff, true).expect("plan diff tile");
+    let (_, _, tiles_nodiff) =
+        plan_tiles(flat_cfg.crop, 320.0, 512.0, &prof_nodiff, true).expect("plan nodiff tile");
+    let res_diff = gpu
+        .simulate_tile(&flat, &prof_diff, &tiles_diff[0], 1.0, 31)
+        .expect("sim diff micron");
+    let res_nodiff = gpu
+        .simulate_tile(&flat, &prof_nodiff, &tiles_nodiff[0], 1.0, 31)
+        .expect("sim nodiff micron");
+    let mean_interior_od = |od: &[[f32; 3]], gw: u32, gh: u32| -> [f64; 3] {
+        let mut s = [0.0f64; 3];
+        let mut c_n = 0usize;
+        for y in 24..(gh - 24) {
+            for x in 24..(gw - 24) {
+                let px = od[(y * gw + x) as usize];
+                for c in 0..3 {
+                    s[c] += px[c] as f64;
+                }
+                c_n += 1;
+            }
+        }
+        [s[0] / c_n as f64, s[1] / c_n as f64, s[2] / c_n as f64]
+    };
+    let od_diff_m = mean_interior_od(
+        res_diff.micron_density.as_ref().expect("micron diff"),
+        tiles_diff[0].grid_w,
+        tiles_diff[0].grid_h,
+    );
+    let od_nodiff_m = mean_interior_od(
+        res_nodiff.micron_density.as_ref().expect("micron nodiff"),
+        tiles_nodiff[0].grid_w,
+        tiles_nodiff[0].grid_h,
+    );
+    eprintln!("Micron dye-mass conservation -> diff={od_diff_m:?} vs nodiff={od_nodiff_m:?}");
+    for c in 0..3 {
+        let rel_od = ((od_diff_m[c] - od_nodiff_m[c]) / od_nodiff_m[c].max(1e-6)).abs();
+        assert!(
+            rel_od < 0.005,
+            "channel {c} micron dye mass drifted >0.5%: diff={}, nodiff={}",
+            od_diff_m[c],
+            od_nodiff_m[c]
+        );
+    }
+
+    assert!(
+        sd_diff[2] < sd_diff[1] * 0.80 && sd_diff[0] < sd_diff[1] * 0.90,
+        "expected asymmetric dye diffusion B < 0.80*G and R < 0.90*G: {sd_diff:?}"
+    );
+    assert!(
+        cb_y_diff < cb_y_nodiff,
+        "expected asymmetric dye diffusion to lower Cb/Y ratio: diff={cb_y_diff} vs nodiff={cb_y_nodiff}"
+    );
+}
+
+#[test]
+fn c41_coupled_clumpy_grain_coherence_and_parity() {
+    let mut prof = FilmProfile::from_stock(FilmStock::Portra400).expect("portra");
+    FilmFormat::Mm16.apply_to_profile(&mut prof);
+    prof.validate().expect("validate default portra400 16mm");
+
+    let mut prof_uncoupled = prof.clone();
+    prof_uncoupled.chemistry.grain_coupling = 0.0;
+    prof_uncoupled.chemistry.grain_clumping = 0.0;
+
+    // 1. CPU/GPU parity & tile-boundary seamlessness on a stepped scene (0.512 x 0.256 mm)
+    let w = 256u32;
+    let h = 128u32;
+    let n = (w * h) as usize;
+    let mut r = vec![0.0f32; n];
+    let mut g = vec![0.0f32; n];
+    let mut b = vec![0.0f32; n];
+    for y in 0..h {
+        for x in 0..w {
+            let v = if x < w / 2 { 6.0 } else { 80.0 };
+            let idx = (y * w + x) as usize;
+            r[idx] = v;
+            g[idx] = v * 0.96;
+            b[idx] = v * 1.04;
+        }
+    }
+    let step_scene = RgbIrradianceField::new(w, h, 0.512, 0.256, r, g, b).expect("step scene");
+    let step_cfg = RenderConfig {
+        crop: CropRect {
+            x_mm: 0.0,
+            y_mm: 0.0,
+            w_mm: 0.512,
+            h_mm: 0.256,
+        },
+        px_per_mm: 250.0,
+        tile_core_um: 512.0,
+        exposure_scale: 1.0,
+        seed: 83,
+        verbose: false,
+    };
+
+    let mut cpu = ColorCpuTileEngine::new();
+    let mut gpu = ColorWgpuTileEngine::new().expect("wgpu color");
+    let out_cpu = render_tiled_color(&mut cpu, &step_scene, &prof, step_cfg).expect("cpu");
+    let out_gpu = render_tiled_color(&mut gpu, &step_scene, &prof, step_cfg).expect("gpu");
+
+    let total_ch = out_cpu.transmittance.len() * 3;
+    let mut err_sum = 0.0f64;
+    let mut err_max = 0.0f32;
+    for (a, b) in out_cpu.transmittance.iter().zip(out_gpu.transmittance.iter()) {
+        for c in 0..3 {
+            let d = (a[c] - b[c]).abs();
+            err_sum += d as f64;
+            err_max = err_max.max(d);
+        }
+    }
+    let mean_err = (err_sum / (total_ch as f64)) as f32;
+    eprintln!(
+        "Coupled clumpy grain CPU/GPU parity -> mean={mean_err:.6e}, max={err_max:.6e}, peak_gpu={} MB",
+        gpu.peak_gpu_memory_bytes() / (1024 * 1024)
+    );
+    assert!(
+        mean_err < 5e-5,
+        "coupled clumpy grain CPU/GPU parity mismatch: mean={mean_err}, max={err_max}"
+    );
+    assert!(
+        gpu.peak_gpu_memory_bytes() < 80 * 1024 * 1024,
+        "peak GPU memory exceeded 80 MB: {}",
+        gpu.peak_gpu_memory_bytes()
+    );
+
+    let out_split = render_tiled_color(
+        &mut gpu,
+        &step_scene,
+        &prof,
+        RenderConfig {
+            tile_core_um: 256.0,
+            ..step_cfg
+        },
+    )
+    .expect("split render");
+    let mut seam_sum = 0.0f64;
+    let mut seam_cnt = 0usize;
+    for y in 0..out_gpu.height {
+        for x in 60..68 {
+            let idx = (y * out_gpu.width + x) as usize;
+            for c in 0..3 {
+                seam_sum +=
+                    (out_gpu.transmittance[idx][c] - out_split.transmittance[idx][c]).abs() as f64;
+                seam_cnt += 1;
+            }
+        }
+    }
+    let seam_mean = (seam_sum / (seam_cnt as f64)) as f32;
+    eprintln!("Coupled clumpy grain tile seam mean={seam_mean:.6e}");
+    assert!(
+        seam_mean < 5e-5,
+        "coupled clumpy grain tile boundary mismatch: seam_mean={seam_mean}"
+    );
+
+    // 2. Inter-layer RGB correlation and reduced green-magenta opponent noise on neutral mid-gray
+    let fw = 128u32;
+    let fh = 128u32;
+    let fn_px = (fw * fh) as usize;
+    let flat = RgbIrradianceField::new(
+        fw,
+        fh,
+        0.512,
+        0.512,
+        vec![24.0f32; fn_px],
+        vec![24.0f32; fn_px],
+        vec![24.0f32; fn_px],
+    )
+    .expect("flat mid-gray");
+    let flat_cfg = RenderConfig {
+        crop: CropRect {
+            x_mm: 0.0,
+            y_mm: 0.0,
+            w_mm: 0.512,
+            h_mm: 0.512,
+        },
+        px_per_mm: 320.0,
+        tile_core_um: 512.0,
+        exposure_scale: 1.0,
+        seed: 41,
+        verbose: false,
+    };
+
+    let neg_coup = render_tiled_color(&mut gpu, &flat, &prof, flat_cfg).expect("coupled flat");
+    let neg_uncoup =
+        render_tiled_color(&mut gpu, &flat, &prof_uncoupled, flat_cfg).expect("uncoupled flat");
+
+    let measure_coherence = |trans: &[[f32; 3]], w_px: u32, h_px: u32| -> (f32, f32, f32, f32) {
+        let mut ds = Vec::new();
+        let mut mean = [0.0f64; 3];
+        for y in 8..(h_px - 8) {
+            for x in 8..(w_px - 8) {
+                let px = trans[(y * w_px + x) as usize];
+                let d = [
+                    -(px[0].max(1e-6).log10()) as f64,
+                    -(px[1].max(1e-6).log10()) as f64,
+                    -(px[2].max(1e-6).log10()) as f64,
+                ];
+                for c in 0..3 {
+                    mean[c] += d[c];
+                }
+                ds.push(d);
+            }
+        }
+        let n_f = ds.len() as f64;
+        for m in &mut mean {
+            *m /= n_f;
+        }
+        let mut cov = [[0.0f64; 3]; 3];
+        let mut var_y = 0.0f64;
+        let mut var_gm = 0.0f64;
+        for d in &ds {
+            let dr = d[0] - mean[0];
+            let dg = d[1] - mean[1];
+            let db = d[2] - mean[2];
+            let arr = [dr, dg, db];
+            for i in 0..3 {
+                for j in 0..3 {
+                    cov[i][j] += arr[i] * arr[j];
+                }
+            }
+            let yv = 0.2126 * dr + 0.7152 * dg + 0.0722 * db;
+            let gm = dg - 0.5 * (dr + db);
+            var_y += yv * yv;
+            var_gm += gm * gm;
+        }
+        let corr_rg = (cov[0][1] / (cov[0][0] * cov[1][1]).sqrt()) as f32;
+        let corr_rb = (cov[0][2] / (cov[0][0] * cov[2][2]).sqrt()) as f32;
+        let corr_gb = (cov[1][2] / (cov[1][1] * cov[2][2]).sqrt()) as f32;
+        let gm_over_y = (var_gm / var_y.max(1e-12)).sqrt() as f32;
+        (corr_rg, corr_rb, corr_gb, gm_over_y)
+    };
+
+    let (rg_c, rb_c, gb_c, gm_y_c) =
+        measure_coherence(&neg_coup.transmittance, neg_coup.width, neg_coup.height);
+    let (rg_u, rb_u, gb_u, gm_y_u) =
+        measure_coherence(&neg_uncoup.transmittance, neg_uncoup.width, neg_uncoup.height);
+    eprintln!(
+        "Coupled clumpy coherence -> coupled=(RG={rg_c:.3}, RB={rb_c:.3}, GB={gb_c:.3}, GM/Y={gm_y_c:.3}) vs uncoupled=(RG={rg_u:.3}, RB={rb_u:.3}, GB={gb_u:.3}, GM/Y={gm_y_u:.3})"
+    );
+    assert!(
+        rg_c > 0.65 && gb_c > 0.60 && rb_c > 0.55,
+        "expected strong inter-channel density coherence: RG={rg_c}, RB={rb_c}, GB={gb_c}"
+    );
+    assert!(
+        gm_y_c < 0.75 && gm_y_u > 1.1,
+        "expected coupled GM/Y < 0.75 vs uncoupled > 1.1: coupled={gm_y_c}, uncoupled={gm_y_u}"
+    );
+}
+
+#[test]
+fn bw_micro_clumping_and_smoothstep_parity() {
+    let mut cpu = CpuTileEngine::new();
+    let mut gpu = WgpuTileEngine::new().expect("wgpu bw");
+
+    let w = 256u32;
+    let h = 128u32;
+    let mut step_data = Vec::with_capacity((w * h) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            step_data.push(if x < w / 2 { 6.0 } else { 110.0 });
+        }
+    }
+    let step_scene = IrradianceField::new(w, h, 0.512, 0.256, step_data).expect("bw step scene");
+    let parity_crop = CropRect {
+        x_mm: 0.16,
+        y_mm: 0.04,
+        w_mm: 0.192,
+        h_mm: 0.128,
+    };
+
+    for (label, stock) in [("Tri-X", FilmStock::TriX), ("HP5", FilmStock::Hp5)] {
+        let prof = FilmProfile::from_stock(stock).expect("load bw stock");
+        assert!(
+            prof.chemistry.grain_clumping > 0.0,
+            "{label} should enable micro-clumping"
+        );
+        let (_, _, tiles) =
+            plan_tiles(parity_crop, 250.0, 256.0, &prof, true).expect("plan bw parity tile");
+        let cpu_res = cpu
+            .simulate_tile(&step_scene, &prof, &tiles[0], 1.0, 77)
+            .expect("cpu bw tile");
+        let gpu_res = gpu
+            .simulate_tile(&step_scene, &prof, &tiles[0], 1.0, 77)
+            .expect("gpu bw tile");
+
+        let cpu_od = cpu_res.micron_density.as_ref().expect("cpu od");
+        let gpu_od = gpu_res.micron_density.as_ref().expect("gpu od");
+        let mut od_max = 0.0f32;
+        let mut od_sum = 0.0f64;
+        for (a, b) in cpu_od.iter().zip(gpu_od.iter()) {
+            let d = (a - b).abs();
+            od_max = od_max.max(d);
+            od_sum += d as f64;
+        }
+        let od_mean = od_sum / (cpu_od.len() as f64);
+        let t_max = cpu_res
+            .readout_transmittance
+            .iter()
+            .zip(gpu_res.readout_transmittance.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "B&W {label} micro-clumping parity -> OD max={od_max:.4e}, mean={od_mean:.4e}, T max={t_max:.4e}"
+        );
+        assert!(
+            od_max < 1e-3 && od_mean < 1e-5 && t_max < 1e-4,
+            "B&W {label} CPU/GPU parity failed: od_max={od_max}, od_mean={od_mean}, t_max={t_max}"
+        );
+    }
+
+    // Tile seam continuity & Selwyn RMS granularity boost from micro-clumping with preserved mean OD
+    let tri_x = FilmProfile::from_stock(FilmStock::TriX).expect("tri-x");
+    let mut tri_x_noclump = tri_x.clone();
+    tri_x_noclump.chemistry.grain_clumping = 0.0;
+
+    let seam_cfg = RenderConfig {
+        crop: CropRect {
+            x_mm: 0.0,
+            y_mm: 0.0,
+            w_mm: 0.512,
+            h_mm: 0.256,
+        },
+        px_per_mm: 250.0,
+        tile_core_um: 512.0,
+        exposure_scale: 1.0,
+        seed: 42,
+        verbose: false,
+    };
+    let single = render_tiled(&mut gpu, &step_scene, &tri_x, seam_cfg).expect("single bw");
+    let split = render_tiled(
+        &mut gpu,
+        &step_scene,
+        &tri_x,
+        RenderConfig {
+            tile_core_um: 256.0,
+            ..seam_cfg
+        },
+    )
+    .expect("split bw");
+    let mut seam_sum = 0.0f64;
+    let mut seam_cnt = 0usize;
+    for y in 0..single.height {
+        for x in 60..68 {
+            let idx = (y * single.width + x) as usize;
+            seam_sum += (single.transmittance[idx] - split.transmittance[idx]).abs() as f64;
+            seam_cnt += 1;
+        }
+    }
+    let seam_mean = (seam_sum / (seam_cnt as f64)) as f32;
+    eprintln!("B&W micro-clumping tile seam mean={seam_mean:.6e}");
+    assert!(seam_mean < 5e-5, "B&W tile seam mismatch: {seam_mean}");
+
+    let fw = 256u32;
+    let fh = 256u32;
+    let flat = IrradianceField::new(fw, fh, 1.024, 1.024, vec![28.0f32; (fw * fh) as usize])
+        .expect("flat bw");
+    let flat_cfg = RenderConfig {
+        crop: CropRect {
+            x_mm: 0.0,
+            y_mm: 0.0,
+            w_mm: 1.024,
+            h_mm: 1.024,
+        },
+        px_per_mm: 250.0,
+        tile_core_um: 512.0,
+        exposure_scale: 1.0,
+        seed: 19,
+        verbose: false,
+    };
+    let out_clump = render_tiled(&mut gpu, &flat, &tri_x, flat_cfg).expect("clump bw");
+    let out_noclump = render_tiled(&mut gpu, &flat, &tri_x_noclump, flat_cfg).expect("noclump bw");
+
+    let mean_d = |buf: &[f32]| -> f64 {
+        buf.iter().map(|&t| -t.max(1e-6).log10() as f64).sum::<f64>() / (buf.len() as f64)
+    };
+    let d_c = mean_d(&out_clump.transmittance);
+    let d_nc = mean_d(&out_noclump.transmittance);
+    let rel_d_drift = ((d_c - d_nc) / d_nc.max(1e-6)).abs();
+
+    let selwyn_c = measure_selwyn_rms_granularity(
+        &out_clump.transmittance,
+        out_clump.width,
+        out_clump.height,
+        250.0,
+        24.0,
+    );
+    let selwyn_nc = measure_selwyn_rms_granularity(
+        &out_noclump.transmittance,
+        out_noclump.width,
+        out_noclump.height,
+        250.0,
+        24.0,
+    );
+    eprintln!(
+        "B&W micro-clumping -> mean_D clump={d_c:.4} vs no_clump={d_nc:.4} (drift={rel_d_drift:.4}); Selwyn={selwyn_c:.4} vs {selwyn_nc:.4}"
+    );
+    assert!(
+        rel_d_drift < 0.02,
+        "micro-clumping drifted B&W mean density too much: {rel_d_drift}"
+    );
+    assert!(
+        selwyn_c > selwyn_nc,
+        "expected B&W micro-clumping to increase Selwyn granularity: {selwyn_c} vs {selwyn_nc}"
+    );
+}
+
+#[test]
+fn natura1600_low_light_speed_and_parity() {
+    let natura = FilmProfile::from_stock(FilmStock::Natura1600).expect("natura 1600");
+    let portra = FilmProfile::from_stock(FilmStock::Portra400).expect("portra 400");
+
+    // 1. CPU/GPU parity & VRAM guard
+    let w = 128u32;
+    let h = 128u32;
+    let n = (w * h) as usize;
+    let mut r = vec![0.0f32; n];
+    let mut g = vec![0.0f32; n];
+    let mut b = vec![0.0f32; n];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) as usize;
+            let e = if x < w / 2 { 3.0 } else { 60.0 };
+            r[idx] = e;
+            g[idx] = e * 0.95;
+            b[idx] = e * 0.90;
+        }
+    }
+    let scene = RgbIrradianceField::new(w, h, 0.512, 0.512, r, g, b).expect("natura step");
+    let cfg = RenderConfig {
+        crop: CropRect {
+            x_mm: 0.0,
+            y_mm: 0.0,
+            w_mm: 0.512,
+            h_mm: 0.512,
+        },
+        px_per_mm: 250.0,
+        tile_core_um: 512.0,
+        exposure_scale: 1.0,
+        seed: 51,
+        verbose: false,
+    };
+
+    let mut cpu = ColorCpuTileEngine::new();
+    let mut gpu = ColorWgpuTileEngine::new().expect("wgpu color");
+    let out_cpu = render_tiled_color(&mut cpu, &scene, &natura, cfg).expect("cpu natura");
+    let out_gpu = render_tiled_color(&mut gpu, &scene, &natura, cfg).expect("gpu natura");
+    let mut err_sum = 0.0f64;
+    let mut err_max = 0.0f32;
+    for (a, b_px) in out_cpu.transmittance.iter().zip(out_gpu.transmittance.iter()) {
+        for c in 0..3 {
+            let d = (a[c] - b_px[c]).abs();
+            err_sum += d as f64;
+            err_max = err_max.max(d);
+        }
+    }
+    let mean_err = (err_sum / ((out_cpu.transmittance.len() * 3) as f64)) as f32;
+    eprintln!(
+        "Natura 1600 CPU/GPU parity -> mean={mean_err:.6e}, max={err_max:.6e}, peak_gpu={} MB",
+        gpu.peak_gpu_memory_bytes() / (1024 * 1024)
+    );
+    assert!(
+        mean_err < 5e-5,
+        "Natura 1600 CPU/GPU parity mismatch: mean={mean_err}, max={err_max}"
+    );
+    assert!(
+        gpu.peak_gpu_memory_bytes() < 80 * 1024 * 1024,
+        "Natura 1600 peak GPU VRAM exceeded 80 MB: {}",
+        gpu.peak_gpu_memory_bytes()
+    );
+
+    // 2. ISO 1600 low-light speed advantage over ISO 400 (Portra 400) above clear base D_min
+    let low_light = RgbIrradianceField::new(
+        w,
+        h,
+        0.512,
+        0.512,
+        vec![2.0f32; n],
+        vec![2.0f32; n],
+        vec![2.0f32; n],
+    )
+    .expect("low light scene");
+    let neg_natura = render_tiled_color(&mut gpu, &low_light, &natura, cfg).expect("natura low");
+    let neg_portra = render_tiled_color(&mut gpu, &low_light, &portra, cfg).expect("portra low");
+
+    let net_green_od = |trans: &[[f32; 3]], base_g: f32| -> f32 {
+        let mean_t = trans.iter().map(|px| px[1] as f64).sum::<f64>() / (trans.len() as f64);
+        -(mean_t.max(1e-6) as f32).log10() - base_g
+    };
+    let d_natura = net_green_od(&neg_natura.transmittance, natura.effective_base_d_min_rgb()[1]);
+    let d_portra = net_green_od(&neg_portra.transmittance, portra.effective_base_d_min_rgb()[1]);
+    eprintln!("Low-light (E=2.0) net green OD -> Natura1600={d_natura:.4} vs Portra400={d_portra:.4}");
+    assert!(
+        d_natura > d_portra + 0.05,
+        "expected Natura 1600 higher low-light net shadow density than Portra 400: {d_natura} vs {d_portra}"
+    );
 }

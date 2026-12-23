@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
 
-use crate::profile::{FilmStock, ReadoutMode};
+use crate::profile::{FilmFormat, FilmStock, ReadoutMode};
 use crate::readout::MeterMode;
 use crate::tiling::CropRect;
 
@@ -51,9 +51,17 @@ pub struct Cli {
     #[arg(long)]
     pub profile: Option<PathBuf>,
 
-    /// Built-in calibrated film stock preset (`tri-x`, `hp5`, `portra400`, `gold200`, `cinestill800t`, `ektar100`).
+    /// Built-in calibrated film stock preset (`tri-x`, `hp5`, `portra400`, `gold200`, `cinestill800t`, `ektar100`, `natura1600`).
     #[arg(long, value_enum)]
     pub stock: Option<FilmStock>,
+
+    /// Physical film gate format (`35mm`, `half-frame`, `super16`, `16mm`, `6x7`); scales grain and halation from true gate geometry.
+    #[arg(long, value_enum)]
+    pub format: Option<FilmFormat>,
+
+    /// Center-crop the rendered frame to match the exact aspect ratio of `--format` (e.g., 1.37:1 for 16mm, 1.69:1 for Super 16).
+    #[arg(long)]
+    pub gate_crop: bool,
 
     /// Use the built-in 9-sublayer color negative profile (Portra 400 + DIR couplers + RA-4 paper).
     #[arg(long)]
@@ -75,9 +83,9 @@ pub struct Cli {
     #[arg(long)]
     pub crop: Option<CropRect>,
 
-    /// Output scan resolution in pixels per millimeter.
-    #[arg(long, default_value_t = 150.0)]
-    pub px_per_mm: f32,
+    /// Output scan resolution in pixels per millimeter (defaults to 150 for 35mm, 320 for 16mm, 300 for Super 16).
+    #[arg(long)]
+    pub px_per_mm: Option<f32>,
 
     /// Optional override for micron grid pitch (um per texel).
     #[arg(long)]
@@ -102,6 +110,10 @@ pub struct Cli {
     /// Target mid-gray print reflectance for --auto-print metering (default 0.18).
     #[arg(long, default_value_t = 0.18)]
     pub meter_target: f32,
+
+    /// Maximum linear print reflectance for clear unexposed film base (`D_min`) under `--auto-print` (0.0 disables black anchoring).
+    #[arg(long, default_value_t = 0.003)]
+    pub black_floor: f32,
 
     /// Color-head balance strength in [0, 1] for --auto-print in color mode (1.0 = full neutralization).
     #[arg(long, default_value_t = 1.0)]
@@ -158,4 +170,8 @@ pub struct Cli {
     /// Optional directory to dump intermediate linear EXR diagnostic stages.
     #[arg(long)]
     pub debug_dumps: Option<PathBuf>,
+
+    /// Print per-stage CPU and per-pass GPU timing breakdowns (using wgpu timestamp queries when supported).
+    #[arg(long)]
+    pub profile_timing: bool,
 }

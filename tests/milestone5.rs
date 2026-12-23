@@ -37,6 +37,7 @@ fn auto_print_metering_neutralizes_color_and_exposure() {
                     mode,
                     target_reflectance: 0.18,
                     color_head_strength: 1.0,
+                    ..AutoMeterConfig::default()
                 },
             );
             let print = apply_print_paper(&neg, &bw.paper, Some(offset));
@@ -64,6 +65,7 @@ fn auto_print_metering_neutralizes_color_and_exposure() {
             mode: MeterMode::Spot,
             target_reflectance: 0.18,
             color_head_strength: 1.0,
+            ..AutoMeterConfig::default()
         },
     );
     let print_spot = apply_print_paper(&spot_neg, &bw.paper, Some(off_spot));
@@ -87,6 +89,7 @@ fn auto_print_metering_neutralizes_color_and_exposure() {
             mode: MeterMode::Center,
             target_reflectance: 0.18,
             color_head_strength: 1.0,
+            ..AutoMeterConfig::default()
         },
     );
     let print_neutral = apply_print_paper_rgb_offsets(&rgb_neg, &color.paper, off_neutral);
@@ -107,6 +110,7 @@ fn auto_print_metering_neutralizes_color_and_exposure() {
             mode: MeterMode::Center,
             target_reflectance: 0.18,
             color_head_strength: 0.0,
+            ..AutoMeterConfig::default()
         },
     );
     let print_nocast = apply_print_paper_rgb_offsets(&rgb_neg, &color.paper, off_nocast);

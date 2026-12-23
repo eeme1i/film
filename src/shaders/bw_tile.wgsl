@@ -1,5 +1,6 @@
 const MAX_CRYSTALS_PER_CELL: u32 = 16u;
 const MAX_PEAK_DENSITY: f32 = 16.0;
+const CHEM_FIXED_SCALE: f32 = 32768.0;
 const PI: f32 = 3.1415927;
 const TWO_PI: f32 = 6.2831855;
 const LN_10: f32 = 2.3025851;
@@ -84,17 +85,23 @@ struct TileUniforms {
     chem_cell_grid_h: u32,
     chem_cell_grid_offset_x_um: f32,
     chem_cell_grid_offset_y_um: f32,
+
+    grain_clumping: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: TileUniforms;
 @group(0) @binding(1) var<storage, read> scene_irradiance: array<f32>;
 @group(0) @binding(2) var<storage, read_write> optical_density: array<f32>;
-@group(0) @binding(3) var<storage, read_write> cell_counts: array<u32>;
+@group(0) @binding(3) var<storage, read_write> cell_counts: array<vec2<u32>>;
 @group(0) @binding(4) var<storage, read_write> cell_crystals: array<vec2<u32>>;
 @group(0) @binding(5) var<storage, read_write> out_readout: array<f32>;
 @group(0) @binding(6) var<storage, read_write> screening_od: array<f32>;
 @group(0) @binding(7) var<storage, read_write> chem_a: array<f32>;
 @group(0) @binding(8) var<storage, read_write> chem_b: array<f32>;
+@group(0) @binding(9) var<storage, read_write> chem_atomic: array<atomic<u32>>;
 
 fn pcg_hash(input: u32) -> u32 {
     let state = input * 747796405u + 2891336453u;
@@ -306,6 +313,52 @@ fn solarization_survival_prob(lambda: f32, threshold: f32, strength: f32) -> f32
     return clamp(det_exp(-strength * ln_ratio * ln_ratio), 0.0, 1.0);
 }
 
+fn clump_grid_val(seed: u32, octave: u32, ix: i32, iy: i32) -> f32 {
+    var h = pcg_hash(seed ^ (octave * 0x9E3779B9u));
+    h = pcg_hash(h ^ bitcast<u32>(ix));
+    h = pcg_hash(h ^ bitcast<u32>(iy));
+    let u1 = f32(h & 0xFFFu) * (1.0 / 4095.0);
+    let u2 = f32((h >> 12u) & 0xFFFu) * (1.0 / 4095.0);
+    return (u1 + u2) - 1.0;
+}
+
+fn clump_value_noise_2d(seed: u32, octave: u32, x_um: f32, y_um: f32, cell_um: f32) -> f32 {
+    let u = x_um / cell_um;
+    let v = y_um / cell_um;
+    let ix = i32(floor(u));
+    let iy = i32(floor(v));
+    let fx = u - f32(ix);
+    let fy = v - f32(iy);
+    let sx = fx * fx * fx * fma(fx, fma(fx, 6.0, -15.0), 10.0);
+    let sy = fy * fy * fy * fma(fy, fma(fy, 6.0, -15.0), 10.0);
+    let n00 = clump_grid_val(seed, octave, ix, iy);
+    let n10 = clump_grid_val(seed, octave, ix + 1, iy);
+    let n01 = clump_grid_val(seed, octave, ix, iy + 1);
+    let n11 = clump_grid_val(seed, octave, ix + 1, iy + 1);
+    let nx0 = fma(n10 - n00, sx, n00);
+    let nx1 = fma(n11 - n01, sx, n01);
+    return fma(nx1 - nx0, sy, nx0);
+}
+
+var<workgroup> w_lut: array<f32, 65>;
+
+fn clump_val_from_hx(hx: u32, iy: i32) -> f32 {
+    let h = pcg_hash(hx ^ bitcast<u32>(iy));
+    let u1 = f32(h & 0xFFFu) * (1.0 / 4095.0);
+    let u2 = f32((h >> 12u) & 0xFFFu) * (1.0 / 4095.0);
+    return (u1 + u2) - 1.0;
+}
+
+fn emulsion_clump_factor(seed: u32, x_um: f32, y_um: f32, strength: f32) -> f32 {
+    if strength <= 0.0 {
+        return 1.0;
+    }
+    let n1 = clump_value_noise_2d(seed, 1u, x_um, y_um, 3.5);
+    let n2 = clump_value_noise_2d(seed, 2u, x_um, y_um, 7.0);
+    let n = fma(0.72, n1, 0.28 * n2) * 3.7;
+    return det_exp(fma(strength, n, -0.5 * strength * strength));
+}
+
 fn sample_scene(x_um: f32, y_um: f32) -> f32 {
     let wf = f32(u.scene_w);
     let hf = f32(u.scene_h);
@@ -428,8 +481,11 @@ fn clear_chem(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= u.chem_w || gid.y >= u.chem_h {
         return;
     }
+    let plane = u.chem_w * u.chem_h;
     let idx = gid.y * u.chem_w + gid.x;
     chem_a[idx] = 0.0;
+    atomicStore(&chem_atomic[idx], 0u);
+    atomicStore(&chem_atomic[plane + idx], 0u);
     screening_od[idx] = 0.0;
 }
 
@@ -440,7 +496,6 @@ fn expose_cells_for_chem(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let global_cx = u.chem_cell_origin_x + i32(gid.x);
     let global_cy = u.chem_cell_origin_y + i32(gid.y);
-    let cell_idx = gid.y * u.chem_cell_grid_w + gid.x;
 
     var rng = rng_from_cell(u.seed, u.sublayer_index, global_cx, global_cy);
     let cell_seed = rng;
@@ -455,8 +510,49 @@ fn expose_cells_for_chem(@builtin(global_invocation_id) gid: vec3<u32>) {
         jitter_q = i32(clamp(1.0 - u.packing_exclusion, 0.0, 1.0) * 32768.0);
     }
 
-    var dev_count: u32 = 0u;
-    let base_idx = cell_idx * MAX_CRYSTALS_PER_CELL;
+    let screen_plane = u.chem_w * u.chem_h;
+    let cw_i = i32(u.chem_w);
+    let ch_i = i32(u.chem_h);
+    let inv_chem_bin = 1.0 / u.chem_bin_um;
+    let sw = u.scene_slice_w;
+    let inv_frame_w_sw = f32(u.scene_w) / u.frame_w_um;
+    let inv_frame_h_sh = f32(u.scene_h) / u.frame_h_um;
+    let max_sx = f32(u.scene_w - 1u);
+    let max_sy = f32(u.scene_h - 1u);
+
+    var cached_sx0: u32 = 0xFFFFFFFFu;
+    var cached_sy0: u32 = 0u;
+    var sc00: f32 = 0.0;
+    var sc10: f32 = 0.0;
+    var sc01: f32 = 0.0;
+    var sc11: f32 = 0.0;
+
+    var cached_scr_x0: u32 = 0xFFFFFFFFu;
+    var cached_scr_y0: u32 = 0u;
+    var scr00: f32 = 0.0;
+    var scr10: f32 = 0.0;
+    var scr01: f32 = 0.0;
+    var scr11: f32 = 0.0;
+
+    let clump_seed = u.seed ^ 0xA511E9B3u;
+    let h_oct1 = pcg_hash(clump_seed ^ 0x9E3779B9u);
+    let h_oct2 = pcg_hash(clump_seed ^ (2u * 0x9E3779B9u));
+    var c_ix1: i32 = 0x7FFFFFFF;
+    var c_iy1: i32 = 0;
+    var n1_00: f32 = 0.0;
+    var n1_10: f32 = 0.0;
+    var n1_01: f32 = 0.0;
+    var n1_11: f32 = 0.0;
+    var c_ix2: i32 = 0x7FFFFFFF;
+    var c_iy2: i32 = 0;
+    var n2_00: f32 = 0.0;
+    var n2_10: f32 = 0.0;
+    var n2_01: f32 = 0.0;
+    var n2_11: f32 = 0.0;
+
+    var cur_bin: i32 = -1;
+    var cur_mass: f32 = 0.0;
+    var cur_screen: f32 = 0.0;
 
     for (var i: u32 = 0u; i < total_crystals; i = i + 1u) {
         var rx: f32;
@@ -477,13 +573,55 @@ fn expose_cells_for_chem(@builtin(global_invocation_id) gid: vec3<u32>) {
         let z = rng_normal(&rng);
         let radius = u.radius_median_um * det_exp(u.radius_sigma_ln * z);
 
+        let local_x_um = u.chem_cell_grid_offset_x_um + (f32(gid.x) + rx) * u.cell_size_um;
+        let local_y_um = u.chem_cell_grid_offset_y_um + (f32(gid.y) + ry) * u.cell_size_um;
         let x_um = (f32(global_cx) + rx) * u.cell_size_um;
         let y_um = (f32(global_cy) + ry) * u.cell_size_um;
-        var irrad = sample_scene(x_um, y_um) * u.exposure_scale;
+
+        let su = clamp(fma(x_um, inv_frame_w_sw, -0.5), 0.0, max_sx);
+        let sv = clamp(fma(y_um, inv_frame_h_sh, -0.5), 0.0, max_sy);
+        let sx0 = u32(floor(su));
+        let sy0 = u32(floor(sv));
+        if sx0 != cached_sx0 || sy0 != cached_sy0 {
+            cached_sx0 = sx0;
+            cached_sy0 = sy0;
+            let sx1 = min(sx0 + 1u, u.scene_w - 1u);
+            let sy1 = min(sy0 + 1u, u.scene_h - 1u);
+            let lx0 = sx0 - u.scene_offset_x;
+            let lx1 = sx1 - u.scene_offset_x;
+            let ly0 = sy0 - u.scene_offset_y;
+            let ly1 = sy1 - u.scene_offset_y;
+            sc00 = scene_irradiance[ly0 * sw + lx0];
+            sc10 = scene_irradiance[ly0 * sw + lx1];
+            sc01 = scene_irradiance[ly1 * sw + lx0];
+            sc11 = scene_irradiance[ly1 * sw + lx1];
+        }
+        let sfx = su - f32(sx0);
+        let sfy = sv - f32(sy0);
+        let ir0 = fma(sc10 - sc00, sfx, sc00);
+        let ir1 = fma(sc11 - sc01, sfx, sc01);
+        var irrad = max(fma(ir1 - ir0, sfy, ir0), 0.0) * u.exposure_scale;
+
         if u.screening_enabled != 0u {
-            let local_x_um = u.chem_cell_grid_offset_x_um + (f32(gid.x) + rx) * u.cell_size_um;
-            let local_y_um = u.chem_cell_grid_offset_y_um + (f32(gid.y) + ry) * u.cell_size_um;
-            irrad = irrad * pow10_neg_screening(sample_chem_screening_bilinear(local_x_um, local_y_um));
+            let cu = clamp(fma(local_x_um, inv_chem_bin, -0.5), 0.0, f32(u.chem_w - 1u));
+            let cv = clamp(fma(local_y_um, inv_chem_bin, -0.5), 0.0, f32(u.chem_h - 1u));
+            let cx0 = u32(floor(cu));
+            let cy0 = u32(floor(cv));
+            if cx0 != cached_scr_x0 || cy0 != cached_scr_y0 {
+                cached_scr_x0 = cx0;
+                cached_scr_y0 = cy0;
+                let cx1 = min(cx0 + 1u, u.chem_w - 1u);
+                let cy1 = min(cy0 + 1u, u.chem_h - 1u);
+                scr00 = screening_od[cy0 * u.chem_w + cx0];
+                scr10 = screening_od[cy0 * u.chem_w + cx1];
+                scr01 = screening_od[cy1 * u.chem_w + cx0];
+                scr11 = screening_od[cy1 * u.chem_w + cx1];
+            }
+            let cfx = cu - f32(cx0);
+            let cfy = cv - f32(cy0);
+            let sc0 = fma(scr10 - scr00, cfx, scr00);
+            let sc1 = fma(scr11 - scr01, cfx, scr01);
+            irrad = irrad * pow10_neg_screening(max(fma(sc1 - sc0, cfy, sc0), 0.0));
         }
         irrad = irrad
             * reciprocity_efficiency(
@@ -517,94 +655,137 @@ fn expose_cells_for_chem(@builtin(global_invocation_id) gid: vec3<u32>) {
                 );
         }
 
-        let r_norm = clamp(radius / u.cell_size_um, 0.0, 1.0);
-        if developed {
-            let clump_r = radius * u.clump_radius_scale;
-            let clump_r_norm = clamp(clump_r / u.cell_size_um, 0.0, 1.0);
-            let raw_d = clamp(u.peak_density / MAX_PEAK_DENSITY, 0.0, 1.0);
-            let density_norm = max(raw_d, select(0.0, 1.0 / 65535.0, u.peak_density > 0.0));
-            cell_crystals[base_idx + dev_count] = vec2<u32>(
-                pack_pos_r(rx, ry, r_norm),
-                pack_u16x2(clump_r_norm, density_norm)
-            );
-            dev_count = dev_count + 1u;
-        } else if u.unexposed_shielding_od > 0.0 {
-            cell_crystals[base_idx + dev_count] = vec2<u32>(
-                pack_pos_r(rx, ry, r_norm),
-                pack_u16x2(0.0, 0.0)
-            );
-            dev_count = dev_count + 1u;
-        }
-    }
-
-    cell_counts[cell_idx] = dev_count;
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn accumulate_chem_from_crystals(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x >= u.chem_w || gid.y >= u.chem_h {
-        return;
-    }
-
-    let x0 = f32(gid.x) * u.chem_bin_um;
-    let x1 = x0 + u.chem_bin_um;
-    let y0 = f32(gid.y) * u.chem_bin_um;
-    let y1 = y0 + u.chem_bin_um;
-
-    let cell_to_chem_x = u.chem_cell_grid_offset_x_um;
-    let cell_to_chem_y = u.chem_cell_grid_offset_y_um;
-
-    let lx0 = max(i32(floor((x0 - cell_to_chem_x) / u.cell_size_um)) - 1, 0);
-    let lx1 = min(i32(floor((x1 - cell_to_chem_x) / u.cell_size_um)) + 1, i32(u.chem_cell_grid_w) - 1);
-    let ly0 = max(i32(floor((y0 - cell_to_chem_y) / u.cell_size_um)) - 1, 0);
-    let ly1 = min(i32(floor((y1 - cell_to_chem_y) / u.cell_size_um)) + 1, i32(u.chem_cell_grid_h) - 1);
-
-    var mass: f32 = 0.0;
-    var screen_mass: f32 = 0.0;
-    for (var ly: i32 = ly0; ly <= ly1; ly = ly + 1) {
-        for (var lx: i32 = lx0; lx <= lx1; lx = lx + 1) {
-            let cell_idx = u32(ly) * u.chem_cell_grid_w + u32(lx);
-            let count = cell_counts[cell_idx];
-            let base = cell_idx * MAX_CRYSTALS_PER_CELL;
-            for (var c: u32 = 0u; c < count; c = c + 1u) {
-                let packed = cell_crystals[base + c];
-                let pos_r = unpack_pos_r(packed.x);
-                let cx_um = cell_to_chem_x + (f32(lx) + pos_r.x) * u.cell_size_um;
-                let cy_um = cell_to_chem_y + (f32(ly) + pos_r.y) * u.cell_size_um;
-                if cx_um >= x0 && cx_um < x1 && cy_um >= y0 && cy_um < y1 {
-                    let props = unpack_u16x2(packed.y);
-                    let peak_d = props.y * MAX_PEAK_DENSITY;
-                    if peak_d > 0.0 {
-                        let clump_r = props.x * u.cell_size_um;
-                        let silver_area = (PI / 3.0) * clump_r * clump_r;
-                        mass = mass + silver_area * peak_d;
+        let c_bx = i32(floor(local_x_um * inv_chem_bin));
+        let c_by = i32(floor(local_y_um * inv_chem_bin));
+        if c_bx >= 0 && c_by >= 0 && c_bx < cw_i && c_by < ch_i {
+            let bin_i = c_by * cw_i + c_bx;
+            var add_m: f32 = 0.0;
+            var add_s: f32 = 0.0;
+            if developed {
+                var clump_mod: f32 = 1.0;
+                if u.grain_clumping > 0.0 {
+                    let u1c = x_um / 3.5;
+                    let v1c = y_um / 3.5;
+                    let ix1 = i32(floor(u1c));
+                    let iy1 = i32(floor(v1c));
+                    if ix1 != c_ix1 || iy1 != c_iy1 {
+                        c_ix1 = ix1;
+                        c_iy1 = iy1;
+                        let hx0 = pcg_hash(h_oct1 ^ bitcast<u32>(ix1));
+                        let hx1 = pcg_hash(h_oct1 ^ bitcast<u32>(ix1 + 1));
+                        n1_00 = clump_val_from_hx(hx0, iy1);
+                        n1_10 = clump_val_from_hx(hx1, iy1);
+                        n1_01 = clump_val_from_hx(hx0, iy1 + 1);
+                        n1_11 = clump_val_from_hx(hx1, iy1 + 1);
                     }
-                    if u.unexposed_shielding_od > 0.0 {
-                        let base_r = pos_r.z * u.cell_size_um;
-                        let crystal_area = (PI / 3.0) * base_r * base_r;
-                        screen_mass = screen_mass + crystal_area * u.unexposed_shielding_od;
+                    let fx1 = u1c - f32(ix1);
+                    let fy1 = v1c - f32(iy1);
+                    let sx1 = fx1 * fx1 * fx1 * fma(fx1, fma(fx1, 6.0, -15.0), 10.0);
+                    let sy1 = fy1 * fy1 * fy1 * fma(fy1, fma(fy1, 6.0, -15.0), 10.0);
+                    let n1 = fma(fma(n1_11 - n1_01, sx1, n1_01) - fma(n1_10 - n1_00, sx1, n1_00), sy1, fma(n1_10 - n1_00, sx1, n1_00));
+
+                    let u2c = x_um / 7.0;
+                    let v2c = y_um / 7.0;
+                    let ix2 = i32(floor(u2c));
+                    let iy2 = i32(floor(v2c));
+                    if ix2 != c_ix2 || iy2 != c_iy2 {
+                        c_ix2 = ix2;
+                        c_iy2 = iy2;
+                        let hx0 = pcg_hash(h_oct2 ^ bitcast<u32>(ix2));
+                        let hx1 = pcg_hash(h_oct2 ^ bitcast<u32>(ix2 + 1));
+                        n2_00 = clump_val_from_hx(hx0, iy2);
+                        n2_10 = clump_val_from_hx(hx1, iy2);
+                        n2_01 = clump_val_from_hx(hx0, iy2 + 1);
+                        n2_11 = clump_val_from_hx(hx1, iy2 + 1);
                     }
+                    let fx2 = u2c - f32(ix2);
+                    let fy2 = v2c - f32(iy2);
+                    let sx2 = fx2 * fx2 * fx2 * fma(fx2, fma(fx2, 6.0, -15.0), 10.0);
+                    let sy2 = fy2 * fy2 * fy2 * fma(fy2, fma(fy2, 6.0, -15.0), 10.0);
+                    let n2 = fma(fma(n2_11 - n2_01, sx2, n2_01) - fma(n2_10 - n2_00, sx2, n2_00), sy2, fma(n2_10 - n2_00, sx2, n2_00));
+
+                    let n = fma(0.72, n1, 0.28 * n2) * 3.7;
+                    clump_mod = det_exp(fma(u.grain_clumping, n, -0.5 * u.grain_clumping * u.grain_clumping));
                 }
+                let clump_r = min(radius * u.clump_radius_scale * (0.90 + 0.10 * clamp(clump_mod, 0.5, 1.8)), u.cell_size_um);
+                let eff_density = min(u.peak_density * clump_mod, MAX_PEAK_DENSITY);
+                add_m = (PI * 0.5) * clump_r * clump_r * eff_density;
+            }
+            if u.unexposed_shielding_od > 0.0 {
+                let base_r = min(radius, u.cell_size_um);
+                add_s = (PI / 3.0) * base_r * base_r * u.unexposed_shielding_od;
+            }
+            if add_m > 0.0 || add_s > 0.0 {
+                if bin_i != cur_bin {
+                    if cur_bin >= 0 {
+                        if cur_mass > 0.0 {
+                            atomicAdd(&chem_atomic[u32(cur_bin)], u32(floor(cur_mass * CHEM_FIXED_SCALE + 0.5)));
+                        }
+                        if cur_screen > 0.0 {
+                            atomicAdd(&chem_atomic[screen_plane + u32(cur_bin)], u32(floor(cur_screen * CHEM_FIXED_SCALE + 0.5)));
+                        }
+                    }
+                    cur_bin = bin_i;
+                    cur_mass = 0.0;
+                    cur_screen = 0.0;
+                }
+                cur_mass = cur_mass + add_m;
+                cur_screen = cur_screen + add_s;
             }
         }
     }
 
-    let bin_area = u.chem_bin_um * u.chem_bin_um;
-    let bin_idx = gid.y * u.chem_w + gid.x;
-    chem_a[bin_idx] = chem_a[bin_idx] + mass / bin_area;
-    if u.unexposed_shielding_od > 0.0 {
-        screening_od[bin_idx] = screening_od[bin_idx] + screen_mass / bin_area;
+    if cur_bin >= 0 {
+        if cur_mass > 0.0 {
+            atomicAdd(&chem_atomic[u32(cur_bin)], u32(floor(cur_mass * CHEM_FIXED_SCALE + 0.5)));
+        }
+        if cur_screen > 0.0 {
+            atomicAdd(&chem_atomic[screen_plane + u32(cur_bin)], u32(floor(cur_screen * CHEM_FIXED_SCALE + 0.5)));
+        }
     }
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn diffuse_chem_h(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn flush_chem_screening(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= u.chem_w || gid.y >= u.chem_h {
         return;
     }
+    let plane = u.chem_w * u.chem_h;
+    let idx = gid.y * u.chem_w + gid.x;
+    let inv_scale_area = 1.0 / (CHEM_FIXED_SCALE * u.chem_bin_um * u.chem_bin_um);
+    screening_od[idx] = f32(atomicLoad(&chem_atomic[plane + idx])) * inv_scale_area;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn finalize_chem_atomic(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if gid.x >= u.chem_w || gid.y >= u.chem_h {
+        return;
+    }
+    let idx = gid.y * u.chem_w + gid.x;
+    let inv_scale_area = 1.0 / (CHEM_FIXED_SCALE * u.chem_bin_um * u.chem_bin_um);
+    chem_a[idx] = f32(atomicLoad(&chem_atomic[idx])) * inv_scale_area;
+    screening_od[idx] = 0.0;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn diffuse_chem_h(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {
     let sigma_bins = u.dir_diffusion_sigma_um / u.chem_bin_um;
     let rad = i32(ceil(3.0 * sigma_bins));
     let inv_2s2 = 0.5 / (sigma_bins * sigma_bins);
+    if lidx < 64u && i32(lidx) <= rad {
+        w_lut[lidx] = det_exp(-f32(lidx * lidx) * inv_2s2);
+    }
+    if lidx == 0u && rad == 64 {
+        w_lut[64] = det_exp(-4096.0 * inv_2s2);
+    }
+    workgroupBarrier();
+
+    if gid.x >= u.chem_w || gid.y >= u.chem_h {
+        return;
+    }
     let cw = i32(u.chem_w);
     let row_off = gid.y * u.chem_w;
 
@@ -612,7 +793,12 @@ fn diffuse_chem_h(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sum_w: f32 = 0.0;
     for (var dx: i32 = -rad; dx <= rad; dx = dx + 1) {
         let sx = clamp(i32(gid.x) + dx, 0, cw - 1);
-        let w = det_exp(-f32(dx * dx) * inv_2s2);
+        var w: f32;
+        if rad <= 64 {
+            w = w_lut[u32(abs(dx))];
+        } else {
+            w = det_exp(-f32(dx * dx) * inv_2s2);
+        }
         sum_wv = sum_wv + w * chem_a[row_off + u32(sx)];
         sum_w = sum_w + w;
     }
@@ -620,20 +806,36 @@ fn diffuse_chem_h(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(8, 8, 1)
-fn diffuse_chem_v(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x >= u.chem_w || gid.y >= u.chem_h {
-        return;
-    }
+fn diffuse_chem_v(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {
     let sigma_bins = u.dir_diffusion_sigma_um / u.chem_bin_um;
     let rad = i32(ceil(3.0 * sigma_bins));
     let inv_2s2 = 0.5 / (sigma_bins * sigma_bins);
+    if lidx < 64u && i32(lidx) <= rad {
+        w_lut[lidx] = det_exp(-f32(lidx * lidx) * inv_2s2);
+    }
+    if lidx == 0u && rad == 64 {
+        w_lut[64] = det_exp(-4096.0 * inv_2s2);
+    }
+    workgroupBarrier();
+
+    if gid.x >= u.chem_w || gid.y >= u.chem_h {
+        return;
+    }
     let ch = i32(u.chem_h);
 
     var sum_wv: f32 = 0.0;
     var sum_w: f32 = 0.0;
     for (var dy: i32 = -rad; dy <= rad; dy = dy + 1) {
         let sy = clamp(i32(gid.y) + dy, 0, ch - 1);
-        let w = det_exp(-f32(dy * dy) * inv_2s2);
+        var w: f32;
+        if rad <= 64 {
+            w = w_lut[u32(abs(dy))];
+        } else {
+            w = det_exp(-f32(dy * dy) * inv_2s2);
+        }
         sum_wv = sum_wv + w * chem_b[u32(sy) * u.chem_w + gid.x];
         sum_w = sum_w + w;
     }
@@ -662,7 +864,59 @@ fn generate_and_expose_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
         jitter_q = i32(clamp(1.0 - u.packing_exclusion, 0.0, 1.0) * 32768.0);
     }
 
+    let sw = u.scene_slice_w;
+    let inv_frame_w_sw = f32(u.scene_w) / u.frame_w_um;
+    let inv_frame_h_sh = f32(u.scene_h) / u.frame_h_um;
+    let max_sx = f32(u.scene_w - 1u);
+    let max_sy = f32(u.scene_h - 1u);
+    let inv_texel_um = 1.0 / u.texel_um;
+    let inv_chem_bin = 1.0 / u.chem_bin_um;
+
+    var cached_sx0: u32 = 0xFFFFFFFFu;
+    var cached_sy0: u32 = 0u;
+    var sc00: f32 = 0.0;
+    var sc10: f32 = 0.0;
+    var sc01: f32 = 0.0;
+    var sc11: f32 = 0.0;
+
+    var cached_scr_x0: u32 = 0xFFFFFFFFu;
+    var cached_scr_y0: u32 = 0u;
+    var scr00: f32 = 0.0;
+    var scr10: f32 = 0.0;
+    var scr01: f32 = 0.0;
+    var scr11: f32 = 0.0;
+
+    var cached_ch_x0: u32 = 0xFFFFFFFFu;
+    var cached_ch_y0: u32 = 0u;
+    var in00: f32 = 0.0;
+    var in10: f32 = 0.0;
+    var in01: f32 = 0.0;
+    var in11: f32 = 0.0;
+
+    let clump_seed = u.seed ^ 0xA511E9B3u;
+    let h_oct1 = pcg_hash(clump_seed ^ 0x9E3779B9u);
+    let h_oct2 = pcg_hash(clump_seed ^ (2u * 0x9E3779B9u));
+    var c_ix1: i32 = 0x7FFFFFFF;
+    var c_iy1: i32 = 0;
+    var n1_00: f32 = 0.0;
+    var n1_10: f32 = 0.0;
+    var n1_01: f32 = 0.0;
+    var n1_11: f32 = 0.0;
+    var c_ix2: i32 = 0x7FFFFFFF;
+    var c_iy2: i32 = 0;
+    var n2_00: f32 = 0.0;
+    var n2_10: f32 = 0.0;
+    var n2_01: f32 = 0.0;
+    var n2_11: f32 = 0.0;
+
     var dev_count: u32 = 0u;
+    var unexp_count: u32 = 0u;
+    var bb_min_x: f32 = 2.0;
+    var bb_max_x: f32 = -1.0;
+    var bb_min_y: f32 = 2.0;
+    var bb_max_y: f32 = -1.0;
+    let min_screen_norm = u.texel_um / u.cell_size_um;
+    let has_screen = u.unexposed_shielding_od > 0.0;
     let base_idx = cell_idx * MAX_CRYSTALS_PER_CELL;
 
     for (var i: u32 = 0u; i < total_crystals; i = i + 1u) {
@@ -686,11 +940,52 @@ fn generate_and_expose_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let x_um = (f32(global_cx) + rx) * u.cell_size_um;
         let y_um = (f32(global_cy) + ry) * u.cell_size_um;
-        var irrad = sample_scene(x_um, y_um) * u.exposure_scale;
+        let su = clamp(fma(x_um, inv_frame_w_sw, -0.5), 0.0, max_sx);
+        let sv = clamp(fma(y_um, inv_frame_h_sh, -0.5), 0.0, max_sy);
+        let sx0 = u32(floor(su));
+        let sy0 = u32(floor(sv));
+        if sx0 != cached_sx0 || sy0 != cached_sy0 {
+            cached_sx0 = sx0;
+            cached_sy0 = sy0;
+            let sx1 = min(sx0 + 1u, u.scene_w - 1u);
+            let sy1 = min(sy0 + 1u, u.scene_h - 1u);
+            let lx0 = sx0 - u.scene_offset_x;
+            let lx1 = sx1 - u.scene_offset_x;
+            let ly0 = sy0 - u.scene_offset_y;
+            let ly1 = sy1 - u.scene_offset_y;
+            sc00 = scene_irradiance[ly0 * sw + lx0];
+            sc10 = scene_irradiance[ly0 * sw + lx1];
+            sc01 = scene_irradiance[ly1 * sw + lx0];
+            sc11 = scene_irradiance[ly1 * sw + lx1];
+        }
+        let sfx = su - f32(sx0);
+        let sfy = sv - f32(sy0);
+        let ir0 = fma(sc10 - sc00, sfx, sc00);
+        let ir1 = fma(sc11 - sc01, sfx, sc01);
+        var irrad = max(fma(ir1 - ir0, sfy, ir0), 0.0) * u.exposure_scale;
+
+        let local_x_um = u.cell_grid_offset_x_um + (f32(gid.x) + rx) * u.cell_size_um;
+        let local_y_um = u.cell_grid_offset_y_um + (f32(gid.y) + ry) * u.cell_size_um;
         if u.screening_enabled != 0u {
-            let local_x_um = u.cell_grid_offset_x_um + (f32(gid.x) + rx) * u.cell_size_um;
-            let local_y_um = u.cell_grid_offset_y_um + (f32(gid.y) + ry) * u.cell_size_um;
-            irrad = irrad * pow10_neg_screening(sample_screening_bilinear(local_x_um, local_y_um));
+            let sru = clamp(fma(local_x_um, inv_texel_um, -0.5), 0.0, f32(u.grid_w - 1u));
+            let srv = clamp(fma(local_y_um, inv_texel_um, -0.5), 0.0, f32(u.grid_h - 1u));
+            let srx0 = u32(floor(sru));
+            let sry0 = u32(floor(srv));
+            if srx0 != cached_scr_x0 || sry0 != cached_scr_y0 {
+                cached_scr_x0 = srx0;
+                cached_scr_y0 = sry0;
+                let srx1 = min(srx0 + 1u, u.grid_w - 1u);
+                let sry1 = min(sry0 + 1u, u.grid_h - 1u);
+                scr00 = screening_od[sry0 * u.grid_w + srx0];
+                scr10 = screening_od[sry0 * u.grid_w + srx1];
+                scr01 = screening_od[sry1 * u.grid_w + srx0];
+                scr11 = screening_od[sry1 * u.grid_w + srx1];
+            }
+            let srfx = sru - f32(srx0);
+            let srfy = srv - f32(sry0);
+            let sc0 = fma(scr10 - scr00, srfx, scr00);
+            let sc1 = fma(scr11 - scr01, srfx, scr01);
+            irrad = irrad * pow10_neg_screening(max(fma(sc1 - sc0, srfy, sc0), 0.0));
         }
         irrad = irrad
             * reciprocity_efficiency(
@@ -729,34 +1024,118 @@ fn generate_and_expose_cells(@builtin(global_invocation_id) gid: vec3<u32>) {
             var eff_density: f32 = u.peak_density;
             var eff_clump_r: f32 = radius * u.clump_radius_scale;
             if u.chem_enabled != 0u {
-                let local_x_um = u.cell_grid_offset_x_um + (f32(gid.x) + rx) * u.cell_size_um;
-                let local_y_um = u.cell_grid_offset_y_um + (f32(gid.y) + ry) * u.cell_size_um;
                 let chem_x_um = local_x_um + (u.grid_origin_x_um - u.chem_origin_x_um);
                 let chem_y_um = local_y_um + (u.grid_origin_y_um - u.chem_origin_y_um);
-                let inhib = sample_chem_bilinear(chem_x_um, chem_y_um);
+                let cu = clamp(fma(chem_x_um, inv_chem_bin, -0.5), 0.0, f32(u.chem_w - 1u));
+                let cv = clamp(fma(chem_y_um, inv_chem_bin, -0.5), 0.0, f32(u.chem_h - 1u));
+                let cx0 = u32(floor(cu));
+                let cy0 = u32(floor(cv));
+                if cx0 != cached_ch_x0 || cy0 != cached_ch_y0 {
+                    cached_ch_x0 = cx0;
+                    cached_ch_y0 = cy0;
+                    let cx1 = min(cx0 + 1u, u.chem_w - 1u);
+                    let cy1 = min(cy0 + 1u, u.chem_h - 1u);
+                    in00 = chem_a[cy0 * u.chem_w + cx0];
+                    in10 = chem_a[cy0 * u.chem_w + cx1];
+                    in01 = chem_a[cy1 * u.chem_w + cx0];
+                    in11 = chem_a[cy1 * u.chem_w + cx1];
+                }
+                let cfx = cu - f32(cx0);
+                let cfy = cv - f32(cy0);
+                let ic0 = fma(in10 - in00, cfx, in00);
+                let ic1 = fma(in11 - in01, cfx, in01);
+                let inhib = max(fma(ic1 - ic0, cfy, ic0), 0.0);
                 let dev_mod = 1.0 / (1.0 + u.exhaustion_strength * inhib);
                 eff_density = min(u.peak_density * dev_mod, MAX_PEAK_DENSITY);
                 let r_scale = 0.88 + 0.12 * clamp(dev_mod, 0.5, 1.5);
                 eff_clump_r = radius * u.clump_radius_scale * r_scale;
             }
+            var clump_mod: f32 = 1.0;
+            if u.grain_clumping > 0.0 {
+                let u1c = x_um / 3.5;
+                let v1c = y_um / 3.5;
+                let ix1 = i32(floor(u1c));
+                let iy1 = i32(floor(v1c));
+                if ix1 != c_ix1 || iy1 != c_iy1 {
+                    c_ix1 = ix1;
+                    c_iy1 = iy1;
+                    let hx0 = pcg_hash(h_oct1 ^ bitcast<u32>(ix1));
+                    let hx1 = pcg_hash(h_oct1 ^ bitcast<u32>(ix1 + 1));
+                    n1_00 = clump_val_from_hx(hx0, iy1);
+                    n1_10 = clump_val_from_hx(hx1, iy1);
+                    n1_01 = clump_val_from_hx(hx0, iy1 + 1);
+                    n1_11 = clump_val_from_hx(hx1, iy1 + 1);
+                }
+                let fx1 = u1c - f32(ix1);
+                let fy1 = v1c - f32(iy1);
+                let sx1 = fx1 * fx1 * fx1 * fma(fx1, fma(fx1, 6.0, -15.0), 10.0);
+                let sy1 = fy1 * fy1 * fy1 * fma(fy1, fma(fy1, 6.0, -15.0), 10.0);
+                let n1 = fma(fma(n1_11 - n1_01, sx1, n1_01) - fma(n1_10 - n1_00, sx1, n1_00), sy1, fma(n1_10 - n1_00, sx1, n1_00));
+
+                let u2c = x_um / 7.0;
+                let v2c = y_um / 7.0;
+                let ix2 = i32(floor(u2c));
+                let iy2 = i32(floor(v2c));
+                if ix2 != c_ix2 || iy2 != c_iy2 {
+                    c_ix2 = ix2;
+                    c_iy2 = iy2;
+                    let hx0 = pcg_hash(h_oct2 ^ bitcast<u32>(ix2));
+                    let hx1 = pcg_hash(h_oct2 ^ bitcast<u32>(ix2 + 1));
+                    n2_00 = clump_val_from_hx(hx0, iy2);
+                    n2_10 = clump_val_from_hx(hx1, iy2);
+                    n2_01 = clump_val_from_hx(hx0, iy2 + 1);
+                    n2_11 = clump_val_from_hx(hx1, iy2 + 1);
+                }
+                let fx2 = u2c - f32(ix2);
+                let fy2 = v2c - f32(iy2);
+                let sx2 = fx2 * fx2 * fx2 * fma(fx2, fma(fx2, 6.0, -15.0), 10.0);
+                let sy2 = fy2 * fy2 * fy2 * fma(fy2, fma(fy2, 6.0, -15.0), 10.0);
+                let n2 = fma(fma(n2_11 - n2_01, sx2, n2_01) - fma(n2_10 - n2_00, sx2, n2_00), sy2, fma(n2_10 - n2_00, sx2, n2_00));
+
+                let n = fma(0.72, n1, 0.28 * n2) * 3.7;
+                clump_mod = det_exp(fma(u.grain_clumping, n, -0.5 * u.grain_clumping * u.grain_clumping));
+            }
+            eff_density = min(eff_density * clump_mod, MAX_PEAK_DENSITY);
+            eff_clump_r = eff_clump_r * (0.90 + 0.10 * clamp(clump_mod, 0.5, 1.8));
             let clump_r_norm = clamp(eff_clump_r / u.cell_size_um, 0.0, 1.0);
             let raw_d = clamp(eff_density / MAX_PEAK_DENSITY, 0.0, 1.0);
             let density_norm = max(raw_d, select(0.0, 1.0 / 65535.0, u.peak_density > 0.0));
+            let infl_r = max(
+                clump_r_norm,
+                select(0.0, clamp(max(r_norm, min_screen_norm), 0.0, 1.0), has_screen)
+            ) + 0.004;
+            bb_min_x = min(bb_min_x, rx - infl_r);
+            bb_max_x = max(bb_max_x, rx + infl_r);
+            bb_min_y = min(bb_min_y, ry - infl_r);
+            bb_max_y = max(bb_max_y, ry + infl_r);
             cell_crystals[base_idx + dev_count] = vec2<u32>(
                 pack_pos_r(rx, ry, r_norm),
                 pack_u16x2(clump_r_norm, density_norm)
             );
             dev_count = dev_count + 1u;
-        } else if u.unexposed_shielding_od > 0.0 {
-            cell_crystals[base_idx + dev_count] = vec2<u32>(
+        } else if has_screen {
+            let infl_r = clamp(max(r_norm, min_screen_norm), 0.0, 1.0) + 0.004;
+            bb_min_x = min(bb_min_x, rx - infl_r);
+            bb_max_x = max(bb_max_x, rx + infl_r);
+            bb_min_y = min(bb_min_y, ry - infl_r);
+            bb_max_y = max(bb_max_y, ry + infl_r);
+            cell_crystals[base_idx + (MAX_CRYSTALS_PER_CELL - 1u - unexp_count)] = vec2<u32>(
                 pack_pos_r(rx, ry, r_norm),
-                pack_u16x2(0.0, 0.0)
+                0u
             );
-            dev_count = dev_count + 1u;
+            unexp_count = unexp_count + 1u;
         }
     }
 
-    cell_counts[cell_idx] = dev_count;
+    var packed_bb: u32 = 0u;
+    if dev_count + unexp_count > 0u {
+        let q_min_x = u32(clamp(floor((bb_min_x + 1.05) * (255.0 / 3.10)), 0.0, 255.0));
+        let q_max_x = u32(clamp(ceil((bb_max_x + 1.05) * (255.0 / 3.10)), 0.0, 255.0));
+        let q_min_y = u32(clamp(floor((bb_min_y + 1.05) * (255.0 / 3.10)), 0.0, 255.0));
+        let q_max_y = u32(clamp(ceil((bb_max_y + 1.05) * (255.0 / 3.10)), 0.0, 255.0));
+        packed_bb = q_min_x | (q_max_x << 8u) | (q_min_y << 16u) | (q_max_y << 24u);
+    }
+    cell_counts[cell_idx] = vec2<u32>(dev_count | (unexp_count << 16u), packed_bb);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -767,43 +1146,68 @@ fn accumulate_sublayer_density(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let tex_x_um = (f32(gid.x) + 0.5) * u.texel_um;
     let tex_y_um = (f32(gid.y) + 0.5) * u.texel_um;
+    let inv_cell_size = 1.0 / u.cell_size_um;
+    let cell_size2 = u.cell_size_um * u.cell_size_um;
+    let tex_cell_x = (tex_x_um - u.cell_grid_offset_x_um) * inv_cell_size;
+    let tex_cell_y = (tex_y_um - u.cell_grid_offset_y_um) * inv_cell_size;
 
-    let home_cx = i32(floor((tex_x_um - u.cell_grid_offset_x_um) / u.cell_size_um)) + u.cell_origin_x;
-    let home_cy = i32(floor((tex_y_um - u.cell_grid_offset_y_um) / u.cell_size_um)) + u.cell_origin_y;
+    let home_lx = i32(floor(tex_cell_x));
+    let home_ly = i32(floor(tex_cell_y));
 
     var added_d: f32 = 0.0;
     var added_screen: f32 = 0.0;
+    let has_screen = u.unexposed_shielding_od > 0.0;
     for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        let ly = home_ly + dy;
+        if ly < 0 || ly >= i32(u.cell_grid_h) {
+            continue;
+        }
+        let qy = (tex_cell_y - f32(ly) + 1.05) * (255.0 / 3.10);
+        let row_cell_off = u32(ly) * u.cell_grid_w;
+        let cy_base = fma(f32(ly), u.cell_size_um, u.cell_grid_offset_y_um);
+
         for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-            let ncx = home_cx + dx;
-            let ncy = home_cy + dy;
-            let lx = ncx - u.cell_origin_x;
-            let ly = ncy - u.cell_origin_y;
-            if lx < 0 || ly < 0 || lx >= i32(u.cell_grid_w) || ly >= i32(u.cell_grid_h) {
+            let lx = home_lx + dx;
+            if lx < 0 || lx >= i32(u.cell_grid_w) {
                 continue;
             }
-            let cell_idx = u32(ly) * u.cell_grid_w + u32(lx);
-            let count = cell_counts[cell_idx];
+            let cell_idx = row_cell_off + u32(lx);
+            let cell_meta = cell_counts[cell_idx];
+            if cell_meta.x == 0u {
+                continue;
+            }
+            let bb = cell_meta.y;
+            let qx = (tex_cell_x - f32(lx) + 1.05) * (255.0 / 3.10);
+            if qx < f32(bb & 0xFFu) || qx > f32((bb >> 8u) & 0xFFu) || qy < f32((bb >> 16u) & 0xFFu) || qy > f32(bb >> 24u) {
+                continue;
+            }
+
+            let dev_count = cell_meta.x & 0xFFFFu;
             let base = cell_idx * MAX_CRYSTALS_PER_CELL;
-            for (var c: u32 = 0u; c < count; c = c + 1u) {
+            let cx_base = fma(f32(lx), u.cell_size_um, u.cell_grid_offset_x_um);
+
+            for (var c: u32 = 0u; c < dev_count; c = c + 1u) {
                 let packed = cell_crystals[base + c];
                 let pos_r = unpack_pos_r(packed.x);
-                let props = unpack_u16x2(packed.y);
-                let cx_local_um = u.cell_grid_offset_x_um + (f32(lx) + pos_r.x) * u.cell_size_um;
-                let cy_local_um = u.cell_grid_offset_y_um + (f32(ly) + pos_r.y) * u.cell_size_um;
-                let clump_r = props.x * u.cell_size_um;
-                let peak_d = props.y * MAX_PEAK_DENSITY;
+                let cx_local_um = fma(pos_r.x, u.cell_size_um, cx_base);
+                let cy_local_um = fma(pos_r.y, u.cell_size_um, cy_base);
                 let dx_um = tex_x_um - cx_local_um;
                 let dy_um = tex_y_um - cy_local_um;
                 let dist2 = dx_um * dx_um + dy_um * dy_um;
+                if dist2 >= cell_size2 {
+                    continue;
+                }
+                let props = unpack_u16x2(packed.y);
+                let clump_r = props.x * u.cell_size_um;
+                let peak_d = props.y * MAX_PEAK_DENSITY;
                 if peak_d > 0.0 && clump_r > 1e-6 {
                     let r2 = clump_r * clump_r;
                     if dist2 < r2 {
                         let t = 1.0 - dist2 / r2;
-                        added_d = added_d + peak_d * t * t;
+                        added_d = added_d + peak_d * t * t * (3.0 - 2.0 * t);
                     }
                 }
-                if u.unexposed_shielding_od > 0.0 {
+                if has_screen {
                     let base_r = pos_r.z * u.cell_size_um;
                     let screen_r = min(max(base_r, u.texel_um), u.cell_size_um);
                     let sr2 = screen_r * screen_r;
@@ -814,12 +1218,36 @@ fn accumulate_sublayer_density(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 }
             }
+
+            if has_screen {
+                let unexp_count = cell_meta.x >> 16u;
+                let start_unexp = MAX_CRYSTALS_PER_CELL - unexp_count;
+                for (var c: u32 = start_unexp; c < MAX_CRYSTALS_PER_CELL; c = c + 1u) {
+                    let packed_x = cell_crystals[base + c].x;
+                    let pos_r = unpack_pos_r(packed_x);
+                    let cx_local_um = fma(pos_r.x, u.cell_size_um, cx_base);
+                    let cy_local_um = fma(pos_r.y, u.cell_size_um, cy_base);
+                    let dx_um = tex_x_um - cx_local_um;
+                    let dy_um = tex_y_um - cy_local_um;
+                    let dist2 = dx_um * dx_um + dy_um * dy_um;
+                    if dist2 < cell_size2 {
+                        let base_r = pos_r.z * u.cell_size_um;
+                        let screen_r = min(max(base_r, u.texel_um), u.cell_size_um);
+                        let sr2 = screen_r * screen_r;
+                        if sr2 > 1e-12 && dist2 < sr2 {
+                            let ts = 1.0 - dist2 / sr2;
+                            let od_eff = u.unexposed_shielding_od * (base_r * base_r) / sr2;
+                            added_screen = added_screen + od_eff * ts * ts;
+                        }
+                    }
+                }
+            }
         }
     }
 
     let idx = gid.y * u.grid_w + gid.x;
     optical_density[idx] = optical_density[idx] + added_d;
-    if u.unexposed_shielding_od > 0.0 {
+    if has_screen {
         screening_od[idx] = screening_od[idx] + added_screen;
     }
 }
@@ -853,6 +1281,17 @@ fn readout_scanner_psf(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ty_min = max(i32(floor((py_um - psf_radius - u.grid_origin_y_um) / u.texel_um)), 0);
     let ty_max = min(i32(ceil((py_um + psf_radius - u.grid_origin_y_um) / u.texel_um)), i32(u.grid_h) - 1);
 
+    var wx_arr: array<f32, 64>;
+    let nx = tx_max - tx_min + 1;
+    let use_wx_arr = nx <= 64;
+    if use_wx_arr {
+        for (var tx: i32 = tx_min; tx <= tx_max; tx = tx + 1) {
+            let tx_um = u.grid_origin_x_um + (f32(tx) + 0.5) * u.texel_um;
+            let dx = tx_um - px_um;
+            wx_arr[tx - tx_min] = exp(-(dx * dx) * inv_2sigma2);
+        }
+    }
+
     var sum_wt: f32 = 0.0;
     var sum_w: f32 = 0.0;
 
@@ -867,7 +1306,13 @@ fn readout_scanner_psf(@builtin(global_invocation_id) gid: vec3<u32>) {
             let dx = tx_um - px_um;
             let d2 = dx * dx + dy2;
             if d2 <= psf_r2 {
-                let w = wy * exp(-(dx * dx) * inv_2sigma2);
+                var wx: f32;
+                if use_wx_arr {
+                    wx = wx_arr[tx - tx_min];
+                } else {
+                    wx = exp(-(dx * dx) * inv_2sigma2);
+                }
+                let w = wy * wx;
                 let trans = optical_density[row_off + u32(tx)];
                 sum_wt = sum_wt + w * trans;
                 sum_w = sum_w + w;

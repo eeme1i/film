@@ -181,10 +181,15 @@ pub struct TileUniforms {
     pub chem_cell_grid_h: u32,
     pub chem_cell_grid_offset_x_um: f32,
     pub chem_cell_grid_offset_y_um: f32,
+
+    pub grain_clumping: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<TileUniforms>() == 256);
+    assert!(std::mem::size_of::<TileUniforms>() == 272);
     assert!(std::mem::size_of::<TileUniforms>().is_multiple_of(16));
     assert!(std::mem::offset_of!(TileUniforms, grid_w) == 16);
     assert!(std::mem::offset_of!(TileUniforms, sublayer_index) == 48);
@@ -201,6 +206,7 @@ const _: () = {
     assert!(std::mem::offset_of!(TileUniforms, chem_origin_x_um) == 200);
     assert!(std::mem::offset_of!(TileUniforms, chem_cell_origin_x) == 232);
     assert!(std::mem::offset_of!(TileUniforms, chem_cell_grid_offset_x_um) == 248);
+    assert!(std::mem::offset_of!(TileUniforms, grain_clumping) == 256);
 };
 
 impl TileUniforms {
@@ -294,6 +300,11 @@ impl TileUniforms {
 
         let chem_enabled =
             u32::from(profile.chemistry.enabled && profile.chemistry.exhaustion_strength > 0.0);
+        let tier_clump_weight = match sublayer_index % 3 {
+            0 => 1.0f32,
+            1 => 0.65,
+            _ => 0.25,
+        };
 
         Self {
             grid_origin_x_um: tile.grid_origin_x_um,
@@ -360,6 +371,10 @@ impl TileUniforms {
             chem_cell_grid_h,
             chem_cell_grid_offset_x_um,
             chem_cell_grid_offset_y_um,
+            grain_clumping: profile.chemistry.grain_clumping * tier_clump_weight,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         }
     }
 
@@ -374,6 +389,38 @@ impl TileUniforms {
     }
 }
 
+/// Per-compute-pass GPU execution timing accumulated across a tiled render.
+#[derive(Debug, Clone, Default)]
+pub struct PassTiming {
+    pub name: String,
+    pub gpu_ms: f64,
+    pub dispatches: u64,
+}
+
+/// Breakdown of peak GPU buffer allocations in bytes.
+#[derive(Debug, Clone, Default)]
+pub struct GpuMemoryBreakdown {
+    pub optical_density_bytes: usize,
+    pub cell_counts_bytes: usize,
+    pub cell_crystals_bytes: usize,
+    pub screening_od_bytes: usize,
+    pub chem_bytes: usize,
+    pub slot_buffers_bytes: usize,
+}
+
+/// Host and GPU timing telemetry collected during a tiled render pass.
+#[derive(Debug, Clone, Default)]
+pub struct EngineTimingSummary {
+    pub gpu_timestamps_supported: bool,
+    pub tiles: usize,
+    pub host_prep_ms: f64,
+    pub host_encode_ms: f64,
+    pub host_wait_ms: f64,
+    pub host_stitch_ms: f64,
+    pub gpu_passes: Vec<PassTiming>,
+    pub memory: Option<GpuMemoryBreakdown>,
+}
+
 /// Backend-agnostic tile simulator trait (WGPU Metal GPU vs CPU reference).
 pub trait FilmTileEngine {
     /// Human-readable backend name.
@@ -382,6 +429,14 @@ pub trait FilmTileEngine {
     /// Peak GPU buffer footprint in bytes observed by this engine (0 for CPU).
     fn peak_gpu_memory_bytes(&self) -> usize {
         0
+    }
+
+    /// Enables or disables detailed per-tile and per-pass timing telemetry.
+    fn set_profile_timing(&mut self, _enabled: bool) {}
+
+    /// Returns accumulated timing telemetry from the most recent render, if enabled.
+    fn timing_summary(&self) -> Option<EngineTimingSummary> {
+        None
     }
 
     /// Simulates all sublayers for a single tile and returns integrated scanner transmittance.
@@ -418,7 +473,7 @@ mod tests {
 
     #[test]
     fn uniform_struct_layout() {
-        assert_eq!(std::mem::size_of::<TileUniforms>(), 256);
+        assert_eq!(std::mem::size_of::<TileUniforms>(), 272);
         assert_eq!(std::mem::size_of::<TileUniforms>() % 16, 0);
         assert_eq!(std::mem::align_of::<TileUniforms>(), 4);
     }

@@ -3,7 +3,7 @@ frame_width_mm = 36.0
 frame_height_mm = 24.0
 base_d_min = 0.12
 texel_um = 0.5
-packing_exclusion = 0.70
+packing_exclusion = 0.40
 
 [scanner]
 psf_sigma_um = 2.2
@@ -23,6 +23,7 @@ enabled = true
 chem_bin_um = 2.0
 dir_diffusion_sigma_um = 14.0
 exhaustion_strength = 0.25
+grain_clumping = 0.065
 
 [paper]
 d_min = 0.05
@@ -62,7 +63,7 @@ quantum_efficiency = 0.30
 sensitivity_gain = 1.0
 activation_threshold = 4
 fog_probability = 0.008
-peak_density = 1.2
+peak_density = 0.80
 unexposed_shielding_od = 0.15
 
 [[sublayers]]
@@ -76,7 +77,7 @@ quantum_efficiency = 0.22
 sensitivity_gain = 0.72
 activation_threshold = 4
 fog_probability = 0.004
-peak_density = 1.8
+peak_density = 1.20
 unexposed_shielding_od = 0.10
 
 [[sublayers]]
@@ -90,7 +91,7 @@ quantum_efficiency = 0.16
 sensitivity_gain = 0.56
 activation_threshold = 5
 fog_probability = 0.002
-peak_density = 2.6
+peak_density = 1.733
 unexposed_shielding_od = 0.0
 
 [spectral]

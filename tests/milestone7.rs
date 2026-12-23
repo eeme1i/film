@@ -436,6 +436,7 @@ fn williams_clapper_paper_and_spatial_veiling_flare() {
             mode: MeterMode::Average,
             target_reflectance: 0.18,
             color_head_strength: 1.0,
+            ..AutoMeterConfig::default()
         },
     );
     let bw_print = apply_print_paper(&bw_neg, &bw.paper, Some(bw_off));
@@ -457,6 +458,7 @@ fn williams_clapper_paper_and_spatial_veiling_flare() {
             mode: MeterMode::Center,
             target_reflectance: 0.18,
             color_head_strength: 1.0,
+            ..AutoMeterConfig::default()
         },
     );
     let rgb_print = apply_print_paper_rgb_offsets(&rgb_neg, &color.paper, rgb_off);

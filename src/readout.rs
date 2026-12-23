@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use exr::prelude as exr;
 use image::{ImageBuffer, Luma, Rgb};
+use rayon::prelude::*;
 
 use crate::profile::PaperProfile;
 use crate::scene::{IrradianceField, RgbIrradianceField};
@@ -139,21 +140,30 @@ pub fn apply_veiling_flare_rgb_spatial(
     let n = w * h;
     let (kernel, rad_px) = build_spatial_flare_kernel(px_per_mm, flare_sigma_mm);
 
-    let mut r = Vec::with_capacity(n);
-    let mut g = Vec::with_capacity(n);
-    let mut b = Vec::with_capacity(n);
-    for px in transmittance {
-        r.push(px[0]);
-        g.push(px[1]);
-        b.push(px[2]);
-    }
-    let br = crate::optical::convolve_2d_fft(&r, w, h, &kernel, rad_px);
-    let bg = crate::optical::convolve_2d_fft(&g, w, h, &kernel, rad_px);
-    let bb = crate::optical::convolve_2d_fft(&b, w, h, &kernel, rad_px);
+    let mut r = vec![0.0f32; n];
+    let mut g = vec![0.0f32; n];
+    let mut b = vec![0.0f32; n];
+    r.par_iter_mut()
+        .zip(g.par_iter_mut())
+        .zip(b.par_iter_mut())
+        .zip(transmittance.par_iter())
+        .for_each(|(((ro, go), bo), px)| {
+            *ro = px[0];
+            *go = px[1];
+            *bo = px[2];
+        });
+    let mut ws = crate::optical::Fft2dWorkspace::new(w, h, rad_px);
+    let k_spec = ws.forward_kernel(&kernel, rad_px);
+    let br = ws.convolve_precomputed_kernel(&r, &k_spec);
+    drop(r);
+    let bg = ws.convolve_precomputed_kernel(&g, &k_spec);
+    drop(g);
+    let bb = ws.convolve_precomputed_kernel(&b, &k_spec);
+    drop(b);
 
     let keep = 1.0 - flare;
     transmittance
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(i, px)| {
             [
@@ -293,6 +303,11 @@ enum PaperDensityModel {
     Tabulated(TabulatedHdCurve),
 }
 
+/// Reflection-calibrated paper H&D densities (`d_paper`) already include multiple-reflection
+/// optical gain; scale by this factor to obtain one-way gelatin transmission density before
+/// entering the Williams-Clapper integral.
+const WC_TRANS_DENSITY_SCALE: f32 = 0.65;
+
 struct PaperChannelCurve {
     model: PaperDensityModel,
     offset: f32,
@@ -341,7 +356,7 @@ impl PaperChannelCurve {
             let mut lut = Vec::with_capacity(LUT_LEN);
             for i in 0..LUT_LEN {
                 let d = ((i as f32) / ((LUT_LEN - 1) as f32)) * d_max_lut;
-                let t_one_way = (-0.5 * LN_10 * d).exp();
+                let t_one_way = (-0.5 * WC_TRANS_DENSITY_SCALE * LN_10 * d).exp();
                 lut.push(williams_clapper_reflectance(
                     t_one_way,
                     paper.paper_base_reflectance,
@@ -417,7 +432,7 @@ pub fn paper_spectral_densities_to_srgb(d_cmy: [f32; 3], paper: &PaperProfile) -
     let raw_r = |d_paper: f32| -> f32 {
         if paper.williams_clapper {
             williams_clapper_reflectance(
-                (-0.5 * LN_10 * d_paper).exp(),
+                (-0.5 * WC_TRANS_DENSITY_SCALE * LN_10 * d_paper).exp(),
                 paper.paper_base_reflectance,
                 paper.gelatin_ior,
             )
@@ -461,7 +476,7 @@ pub fn apply_print_paper(
 ) -> Vec<f32> {
     let offset = exposure_offset_override.unwrap_or(paper.exposure_offset);
     let curve = PaperChannelCurve::from_paper(paper, None, offset);
-    transmittance.iter().map(|&t| curve.eval(t)).collect()
+    transmittance.par_iter().map(|&t| curve.eval(t)).collect()
 }
 
 /// Spatial weighting mode for automatic print exposure and color-head metering.
@@ -478,6 +493,13 @@ pub struct AutoMeterConfig {
     pub mode: MeterMode,
     pub target_reflectance: f32,
     pub color_head_strength: f32,
+    /// Optional film base + fog minimum density (`D_min`) anchor (`[d_r, d_g, d_b]`,
+    /// or `[d_bw; 3]` for B&W). Prevents low-key scenes from printing clear film base
+    /// as milky mid-gray instead of deep paper black.
+    pub base_d_min_rgb: Option<[f32; 3]>,
+    /// Maximum allowed linear print reflectance for clear film base (`D_min`) when
+    /// `base_d_min_rgb` is set (default `0.003` ≈ 3.8% sRGB; `<= 0.0` disables clamping).
+    pub base_black_floor: f32,
 }
 
 impl Default for AutoMeterConfig {
@@ -486,6 +508,8 @@ impl Default for AutoMeterConfig {
             mode: MeterMode::Center,
             target_reflectance: 0.18,
             color_head_strength: 1.0,
+            base_d_min_rgb: None,
+            base_black_floor: 0.003,
         }
     }
 }
@@ -512,52 +536,77 @@ fn robust_weighted_log10_mean<F>(
     width: u32,
     height: u32,
     mode: MeterMode,
-    mut sample_t: F,
+    sample_t: F,
 ) -> f32
 where
-    F: FnMut(usize) -> f32,
+    F: Fn(usize) -> f32 + Sync,
 {
-    let n = (width as usize) * (height as usize);
+    let w_usize = width as usize;
+    let n = w_usize * (height as usize);
     if n == 0 {
         return 0.0;
     }
-    let mut log_vals = Vec::with_capacity(n);
-    let mut weights = Vec::with_capacity(n);
-    let mut sum_w = 0.0f64;
-    let mut sum_wl = 0.0f64;
 
-    for y in 0..height {
-        for x in 0..width {
-            let idx = (y as usize) * (width as usize) + (x as usize);
-            let l = sample_t(idx).max(1e-6).log10();
-            let w = meter_weight(x, y, width, height, mode);
-            log_vals.push(l);
-            weights.push(w);
-            sum_w += w as f64;
-            sum_wl += (w as f64) * (l as f64);
-        }
-    }
+    let (sum_w, sum_wl) = (0..height)
+        .into_par_iter()
+        .map(|y| {
+            let row_off = (y as usize) * w_usize;
+            let mut rw = 0.0f64;
+            let mut rwl = 0.0f64;
+            for x in 0..width {
+                let idx = row_off + (x as usize);
+                let l = sample_t(idx).max(1e-6).log10() as f64;
+                let w = meter_weight(x, y, width, height, mode) as f64;
+                rw += w;
+                rwl += w * l;
+            }
+            (rw, rwl)
+        })
+        .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+
     if sum_w <= 0.0 {
         return 0.0;
     }
     let mean1 = sum_wl / sum_w;
 
-    let mut sum_wvar = 0.0f64;
-    for (&l, &w) in log_vals.iter().zip(weights.iter()) {
-        let d = (l as f64) - mean1;
-        sum_wvar += (w as f64) * d * d;
-    }
+    let sum_wvar = (0..height)
+        .into_par_iter()
+        .map(|y| {
+            let row_off = (y as usize) * w_usize;
+            let mut rvar = 0.0f64;
+            for x in 0..width {
+                let idx = row_off + (x as usize);
+                let l = sample_t(idx).max(1e-6).log10() as f64;
+                let w = meter_weight(x, y, width, height, mode) as f64;
+                let d = l - mean1;
+                rvar += w * d * d;
+            }
+            rvar
+        })
+        .sum::<f64>();
+
     let std1 = (sum_wvar / sum_w).sqrt();
     let band = (2.0 * std1).max(0.05);
 
-    let mut sum_w2 = 0.0f64;
-    let mut sum_wl2 = 0.0f64;
-    for (&l, &w) in log_vals.iter().zip(weights.iter()) {
-        if ((l as f64) - mean1).abs() <= band {
-            sum_w2 += w as f64;
-            sum_wl2 += (w as f64) * (l as f64);
-        }
-    }
+    let (sum_w2, sum_wl2) = (0..height)
+        .into_par_iter()
+        .map(|y| {
+            let row_off = (y as usize) * w_usize;
+            let mut rw = 0.0f64;
+            let mut rwl = 0.0f64;
+            for x in 0..width {
+                let idx = row_off + (x as usize);
+                let l = sample_t(idx).max(1e-6).log10() as f64;
+                if (l - mean1).abs() <= band {
+                    let w = meter_weight(x, y, width, height, mode) as f64;
+                    rw += w;
+                    rwl += w * l;
+                }
+            }
+            (rw, rwl)
+        })
+        .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+
     if sum_w2 > 0.0 {
         (sum_wl2 / sum_w2) as f32
     } else {
@@ -566,7 +615,7 @@ where
 }
 
 fn paper_target_h(paper: &PaperProfile, channel: Option<usize>, target_reflectance: f32) -> f32 {
-    let target_norm = target_reflectance.clamp(0.01, 0.95);
+    let target_norm = target_reflectance.clamp(0.0005, 0.98);
     let curve = PaperChannelCurve::from_paper(paper, channel, 0.0);
     if paper.williams_clapper {
         let (mut lo, mut hi) = match &curve.model {
@@ -630,7 +679,15 @@ pub fn solve_auto_print_exposure_bw(
 ) -> f32 {
     let log_mean = robust_weighted_log10_mean(width, height, cfg.mode, |idx| transmittance[idx]);
     let h_target = paper_target_h(paper, None, cfg.target_reflectance);
-    h_target - log_mean
+    let mut offset = h_target - log_mean;
+    if let Some(base_rgb) = cfg.base_d_min_rgb
+        && cfg.base_black_floor > 0.0
+    {
+        let h_black = paper_target_h(paper, None, cfg.base_black_floor);
+        let min_offset = h_black + base_rgb[0];
+        offset = offset.max(min_offset);
+    }
+    offset
 }
 
 /// Solves automatic RA-4 per-channel print `exposure_offset_rgb` in log10 units from RGB negative
@@ -662,11 +719,26 @@ pub fn solve_auto_print_exposure_rgb(
     let delta_uniform = 0.2126 * delta[0] + 0.7152 * delta[1] + 0.0722 * delta[2];
     let s = cfg.color_head_strength.clamp(0.0, 1.0);
 
-    [
+    let mut solved = [
         (base_offsets[0] + delta_uniform) * (1.0 - s) + neutral[0] * s,
         (base_offsets[1] + delta_uniform) * (1.0 - s) + neutral[1] * s,
         (base_offsets[2] + delta_uniform) * (1.0 - s) + neutral[2] * s,
-    ]
+    ];
+    if let Some(base_d_min) = cfg.base_d_min_rgb
+        && cfg.base_black_floor > 0.0
+    {
+        let mut def = [0.0f32; 3];
+        for c in 0..3 {
+            let h_black = paper_target_h(paper, Some(c), cfg.base_black_floor);
+            let min_off = h_black + base_d_min[c];
+            def[c] = (min_off - solved[c]).max(0.0);
+        }
+        let uniform_lift = def[0].max(def[1]).max(def[2]);
+        for c in 0..3 {
+            solved[c] += uniform_lift * (1.0 - s) + def[c] * s;
+        }
+    }
+    solved
 }
 
 /// Passes RGB negative transmittance through RA-4 color print paper curves with explicit
@@ -692,7 +764,7 @@ pub fn apply_print_paper_rgb_offsets(
         let denom = (r_white - r_black).max(1e-6);
 
         return transmittance
-            .iter()
+            .par_iter()
             .map(|px| {
                 let net_c = (c0.eval_density(px[0]) - paper.d_min).max(0.0);
                 let net_m = (c1.eval_density(px[1]) - paper.d_min).max(0.0);
@@ -727,7 +799,7 @@ pub fn apply_print_paper_rgb_offsets(
     }
 
     transmittance
-        .iter()
+        .par_iter()
         .map(|px| [c0.eval(px[0]), c1.eval(px[1]), c2.eval(px[2])])
         .collect()
 }
@@ -867,7 +939,7 @@ pub fn write_output_image(
     }
 
     let pixels_u16: Vec<u16> = linear_print
-        .iter()
+        .par_iter()
         .map(|&v| (linear_to_srgb(v) * 65535.0).round() as u16)
         .collect();
 
@@ -909,12 +981,15 @@ pub fn write_output_image_rgb(
         bail!("unsupported output format '.{ext}' (use .png, .tif, .tiff, or .exr)");
     }
 
-    let mut pixels_u16 = Vec::with_capacity(n * 3);
-    for px in linear_print {
-        pixels_u16.push((linear_to_srgb(px[0]) * 65535.0).round() as u16);
-        pixels_u16.push((linear_to_srgb(px[1]) * 65535.0).round() as u16);
-        pixels_u16.push((linear_to_srgb(px[2]) * 65535.0).round() as u16);
-    }
+    let mut pixels_u16 = vec![0u16; n * 3];
+    pixels_u16
+        .par_chunks_exact_mut(3)
+        .zip(linear_print.par_iter())
+        .for_each(|(dst, px)| {
+            dst[0] = (linear_to_srgb(px[0]) * 65535.0).round() as u16;
+            dst[1] = (linear_to_srgb(px[1]) * 65535.0).round() as u16;
+            dst[2] = (linear_to_srgb(px[2]) * 65535.0).round() as u16;
+        });
 
     let img: ImageBuffer<Rgb<u16>, Vec<u16>> = ImageBuffer::from_raw(width, height, pixels_u16)
         .context("failed to construct 16-bit RGB image buffer")?;

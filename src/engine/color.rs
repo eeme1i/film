@@ -4,7 +4,7 @@ use crate::rng::MAX_PEAK_DENSITY;
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 
-use crate::engine::{SceneSlice, TileSpec};
+use crate::engine::{EngineTimingSummary, SceneSlice, TileSpec};
 use crate::profile::{FilmProfile, SublayerProfile};
 use crate::scene::RgbIrradianceField;
 
@@ -150,12 +150,17 @@ pub struct ColorTileUniforms {
 
     pub solarization_strength: f32,
     pub readout_mode: u32,
-    pub _pad0: u32,
+    pub dye_diff_sigma_um: f32,
+    pub grain_coupling: f32,
+
+    pub grain_clumping: f32,
     pub _pad1: u32,
+    pub _pad2: u32,
+    pub _pad3: u32,
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<ColorTileUniforms>() == 416);
+    assert!(std::mem::size_of::<ColorTileUniforms>() == 432);
     assert!(std::mem::size_of::<ColorTileUniforms>().is_multiple_of(16));
     assert!(std::mem::offset_of!(ColorTileUniforms, grid_h) == 16);
     assert!(std::mem::offset_of!(ColorTileUniforms, cell_size_um) == 64);
@@ -173,6 +178,9 @@ const _: () = {
     assert!(std::mem::offset_of!(ColorTileUniforms, mask_enabled) == 388);
     assert!(std::mem::offset_of!(ColorTileUniforms, packing_exclusion) == 392);
     assert!(std::mem::offset_of!(ColorTileUniforms, readout_mode) == 404);
+    assert!(std::mem::offset_of!(ColorTileUniforms, dye_diff_sigma_um) == 408);
+    assert!(std::mem::offset_of!(ColorTileUniforms, grain_coupling) == 412);
+    assert!(std::mem::offset_of!(ColorTileUniforms, grain_clumping) == 416);
 };
 
 /// Exact Poisson upper-tail activation probability `P(K >= threshold)` for `K ~ Poisson(lambda)`.
@@ -327,6 +335,13 @@ impl ColorTileUniforms {
             sublayer.fog_probability
         };
 
+        let tier = sublayer_index % 3;
+        let tier_clump_weight = match tier {
+            0 => 1.0f32,
+            1 => 0.65,
+            _ => 0.25,
+        };
+
         Self {
             grid_origin_x_um: tile.grid_origin_x_um,
             grid_origin_y_um: tile.grid_origin_y_um,
@@ -430,8 +445,12 @@ impl ColorTileUniforms {
             solarization_threshold: profile.reciprocity.solarization_threshold,
             solarization_strength: profile.reciprocity.solarization_strength,
             readout_mode: profile.scanner.readout_mode.as_u32(),
-            _pad0: 0,
+            dye_diff_sigma_um: profile.chemistry.dye_diffusion_sigma_um[layer_idx],
+            grain_coupling: profile.chemistry.grain_coupling,
+            grain_clumping: profile.chemistry.grain_clumping * tier_clump_weight,
             _pad1: 0,
+            _pad2: 0,
+            _pad3: 0,
         }
     }
 
@@ -454,6 +473,14 @@ pub trait ColorFilmTileEngine {
     /// Peak GPU buffer footprint in bytes observed by this engine (0 for CPU).
     fn peak_gpu_memory_bytes(&self) -> usize {
         0
+    }
+
+    /// Enables or disables detailed per-tile and per-pass timing telemetry.
+    fn set_profile_timing(&mut self, _enabled: bool) {}
+
+    /// Returns accumulated timing telemetry from the most recent render, if enabled.
+    fn timing_summary(&self) -> Option<EngineTimingSummary> {
+        None
     }
 
     /// Simulates all color negative sublayers + DIR chemistry for a single tile.

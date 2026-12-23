@@ -22,6 +22,9 @@ const CINESTILL_800T_TOML: &str = include_str!("../profiles/cinestill_800t.toml"
 /// Embedded Kodak Ektar 100 fine-grain saturated color negative profile.
 const EKTAR_100_TOML: &str = include_str!("../profiles/kodak_ektar_100.toml");
 
+/// Embedded Fuji Natura 1600 high-speed 4th-color-layer C-41 color negative profile.
+const NATURA_1600_TOML: &str = include_str!("../profiles/fuji_natura_1600.toml");
+
 /// Built-in film stock presets calibrated from sensitometric & spectral data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum FilmStock {
@@ -31,6 +34,77 @@ pub enum FilmStock {
     Gold200,
     Cinestill800t,
     Ektar100,
+    Natura1600,
+}
+
+/// Physical film gate format controlling frame dimensions (and thus grain & halation scale).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FilmFormat {
+    /// Standard 35mm full frame (36.0 x 24.0 mm).
+    #[value(name = "35mm")]
+    Mm35,
+    /// 35mm half frame (24.0 x 18.0 mm).
+    #[value(name = "half-frame", alias = "half35")]
+    HalfFrame,
+    /// Super 16mm motion-picture gate (12.52 x 7.41 mm).
+    #[value(name = "super16", alias = "s16")]
+    Super16,
+    /// Standard 16mm Academy gate (10.26 x 7.49 mm).
+    #[value(name = "16mm", alias = "std16")]
+    Mm16,
+    /// Medium-format 6x7 roll film (70.0 x 56.0 mm).
+    #[value(name = "6x7", alias = "120")]
+    Medium6x7,
+}
+
+impl FilmFormat {
+    /// Physical film gate dimensions `(width_mm, height_mm)`.
+    pub fn gate_mm(self) -> (f32, f32) {
+        match self {
+            Self::Mm35 => (36.0, 24.0),
+            Self::HalfFrame => (24.0, 18.0),
+            Self::Super16 => (12.52, 7.41),
+            Self::Mm16 => (10.26, 7.49),
+            Self::Medium6x7 => (70.0, 56.0),
+        }
+    }
+
+    /// Recommended default scan resolution in pixels per millimeter for this gate.
+    pub fn default_px_per_mm(self) -> f32 {
+        match self {
+            Self::Mm35 => 150.0,
+            Self::HalfFrame => 200.0,
+            Self::Super16 => 300.0,
+            Self::Mm16 => 320.0,
+            Self::Medium6x7 => 80.0,
+        }
+    }
+
+    /// Human-readable format name.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Mm35 => "35mm Full Frame",
+            Self::HalfFrame => "35mm Half Frame",
+            Self::Super16 => "Super 16mm",
+            Self::Mm16 => "Standard 16mm",
+            Self::Medium6x7 => "6x7 Medium Format",
+        }
+    }
+
+    /// Applies physical gate dimensions and high-NA telecine scanner PSF cap to `profile`.
+    pub fn apply_to_profile(self, profile: &mut FilmProfile) {
+        let (w_mm, h_mm) = self.gate_mm();
+        profile.frame_width_mm = w_mm;
+        profile.frame_height_mm = h_mm;
+        let psf_cap = match self {
+            Self::HalfFrame => Some(2.6),
+            Self::Super16 | Self::Mm16 => Some(1.50),
+            Self::Mm35 | Self::Medium6x7 => None,
+        };
+        if let Some(cap) = psf_cap {
+            profile.scanner.psf_sigma_um = profile.scanner.psf_sigma_um.min(cap);
+        }
+    }
 }
 
 /// Emulsion simulation mode.
@@ -390,6 +464,15 @@ pub struct ChemistryProfile {
     /// Development push/pull stops (`-3.0..=+4.0`): adjusts effective speed, contrast, grain clump, and fog.
     #[serde(default)]
     pub push_stops: f32,
+    /// Per-layer lateral oxidized CD-4 dye-cloud diffusion sigma in micrometers (`[Red/Cyan, Green/Magenta, Blue/Yellow]`).
+    #[serde(default)]
+    pub dye_diffusion_sigma_um: [f32; 3],
+    /// Vertical inter-layer emulsion/developer grain coupling fraction in `[0, 1]`.
+    #[serde(default)]
+    pub grain_coupling: f32,
+    /// Meso-scale emulsion flocculation & gelatin developer clumping strength in `[0, 1]`.
+    #[serde(default)]
+    pub grain_clumping: f32,
 }
 
 impl Default for ChemistryProfile {
@@ -407,6 +490,9 @@ impl Default for ChemistryProfile {
                 [0.06, 0.22, 1.00],
             ],
             push_stops: 0.0,
+            dye_diffusion_sigma_um: [0.0, 0.0, 0.0],
+            grain_coupling: 0.0,
+            grain_clumping: 0.0,
         }
     }
 }
@@ -532,6 +618,7 @@ impl FilmProfile {
             FilmStock::Gold200 => ("kodak_gold_200.toml", GOLD_200_TOML),
             FilmStock::Cinestill800t => ("cinestill_800t.toml", CINESTILL_800T_TOML),
             FilmStock::Ektar100 => ("kodak_ektar_100.toml", EKTAR_100_TOML),
+            FilmStock::Natura1600 => ("fuji_natura_1600.toml", NATURA_1600_TOML),
         };
         let profile: Self =
             toml::from_str(raw).with_context(|| format!("failed to parse embedded {label}"))?;
@@ -855,6 +942,21 @@ impl FilmProfile {
         }
         if !is_pos(self.chemistry.chem_bin_um) || !is_pos(self.chemistry.dir_diffusion_sigma_um) {
             bail!("chemistry.chem_bin_um and dir_diffusion_sigma_um must be positive");
+        }
+        for (c, &s) in self.chemistry.dye_diffusion_sigma_um.iter().enumerate() {
+            if !s.is_finite() || !(0.0..=12.0).contains(&s) {
+                bail!("chemistry.dye_diffusion_sigma_um[{c}] must be finite and in [0, 12]");
+            }
+        }
+        if !self.chemistry.grain_coupling.is_finite()
+            || !(0.0..=1.0).contains(&self.chemistry.grain_coupling)
+        {
+            bail!("chemistry.grain_coupling must be finite and in [0, 1]");
+        }
+        if !self.chemistry.grain_clumping.is_finite()
+            || !(0.0..=1.0).contains(&self.chemistry.grain_clumping)
+        {
+            bail!("chemistry.grain_clumping must be finite and in [0, 1]");
         }
         if !self.chemistry.exhaustion_strength.is_finite()
             || self.chemistry.exhaustion_strength < 0.0

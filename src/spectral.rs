@@ -185,6 +185,26 @@ pub fn gaussian_emission_spectrum(
 }
 
 impl SpectralIrradianceField {
+    /// Upsamples a single optical wavelength band from an `RgbIrradianceField` into `out` in
+    /// parallel, matching `SpectralIrradianceField::from_rgb(rgb).bands[band]`.
+    pub fn rgb_to_band_into(rgb: &RgbIrradianceField, band: usize, out: &mut Vec<f32>) {
+        let len = (rgb.width as usize) * (rgb.height as usize);
+        out.resize(len, 0.0);
+        let br = BASIS_R[band];
+        let bg = BASIS_G[band];
+        let bb = BASIS_B[band];
+        out.par_iter_mut()
+            .zip(
+                rgb.r
+                    .par_iter()
+                    .zip(rgb.g.par_iter())
+                    .zip(rgb.b.par_iter()),
+            )
+            .for_each(|(d, ((&r, &g), &b))| {
+                *d = (r.max(0.0) * br + g.max(0.0) * bg + b.max(0.0) * bb).max(0.0);
+            });
+    }
+
     /// Upsamples an `RgbIrradianceField` into 8 optical wavelength bands in parallel.
     pub fn from_rgb(rgb: &RgbIrradianceField) -> Self {
         let len = (rgb.width as usize) * (rgb.height as usize);

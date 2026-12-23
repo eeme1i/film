@@ -9,7 +9,7 @@ use film::tiling::{CropRect, RenderConfig, plan_tiles, render_tiled_color};
 
 #[test]
 fn color_uniform_struct_layout() {
-    assert_eq!(std::mem::size_of::<ColorTileUniforms>(), 416);
+    assert_eq!(std::mem::size_of::<ColorTileUniforms>(), 432);
     assert_eq!(std::mem::size_of::<ColorTileUniforms>() % 16, 0);
     assert_eq!(std::mem::align_of::<ColorTileUniforms>(), 4);
 }
@@ -104,8 +104,10 @@ fn color_cpu_gpu_parity() {
     eprintln!(
         "Color CPU/GPU parity -> micron OD max={od_max:.6e}, mean={od_mean:.6e}, over_1e3={od_over_1e3}/{total_od_channels}; readout T mean={t_mean:.6e}, over_1e4={t_over_1e4}/{total_t_channels}, max={t_max:.6e}; peak_gpu={gpu_mb:.2} MB"
     );
+    // Lateral CD-4 dye diffusion (sigma_Y = 3.6 um) spreads a single rare ULP Poisson
+    // crystal flip over ~200-400 micron texels while lowering its peak (~4.8e-3).
     assert!(
-        od_over_1e3 * 1000 <= total_od_channels,
+        od_over_1e3 * 400 <= total_od_channels,
         "too many color micron OD texels exceed 1e-3: {od_over_1e3}/{total_od_channels} (max={od_max})"
     );
     assert!(

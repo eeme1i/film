@@ -1,11 +1,14 @@
 use film::optical::{
-    apply_optical_transport, build_fresnel_halation_kernel, convolve_2d_fft,
+    apply_optical_transport, apply_spectral_optical_transport,
+    apply_spectral_optical_transport_streamed_color, build_fresnel_halation_kernel,
+    convolve_2d_fft,
 };
-use film::profile::{BayerProfile, OpticsProfile};
+use film::profile::{BayerProfile, FilmProfile, OpticsProfile};
 use film::raw_bayer::{
     recover_clipped_highlights, simulate_bayer_mosaic, splat_bayer_to_irradiance,
 };
 use film::scene::RgbIrradianceField;
+use film::spectral::SpectralIrradianceField;
 
 #[test]
 fn fresnel_halation_annular_ring() {
@@ -220,4 +223,49 @@ fn optical_transport_creates_red_halation_ring() {
         rr > 4.0 * bb,
         "expected strong red-vs-blue halation ratio (>4x), got R={rr} vs B={bb}"
     );
+}
+
+#[test]
+fn streamed_spectral_optics_matches_full_result() {
+    let w = 96u32;
+    let h = 64u32;
+    let profile = FilmProfile::default_color().expect("default color");
+    let scene = RgbIrradianceField::synthetic_color_chart(0.96, 0.64, w, h);
+    let spec_in = SpectralIrradianceField::from_rgb(&scene);
+
+    let full = apply_spectral_optical_transport(&spec_in, &profile.optics, &profile.spectral, 1.0);
+    let full_proj = full.project_to_color_layers_depth_resolved(&profile.spectral);
+    let streamed_rgb = apply_spectral_optical_transport_streamed_color(
+        None,
+        Some(&scene),
+        &profile.optics,
+        &profile.spectral,
+        1.0,
+    );
+    let streamed_spec = apply_spectral_optical_transport_streamed_color(
+        Some(&spec_in),
+        None,
+        &profile.optics,
+        &profile.spectral,
+        1.0,
+    );
+
+    let mut max_rel_rgb = 0.0f32;
+    let mut max_rel_spec = 0.0f32;
+    for i in 0..((w as usize) * (h as usize)) {
+        for (a, b, c) in [
+            (full_proj.r[i], streamed_rgb.r[i], streamed_spec.r[i]),
+            (full_proj.g[i], streamed_rgb.g[i], streamed_spec.g[i]),
+            (full_proj.b[i], streamed_rgb.b[i], streamed_spec.b[i]),
+        ] {
+            let denom = a.abs().max(1.0);
+            max_rel_rgb = max_rel_rgb.max((a - b).abs() / denom);
+            max_rel_spec = max_rel_spec.max((a - c).abs() / denom);
+        }
+    }
+    eprintln!(
+        "Streamed spectral optics max_rel_err: from_rgb={max_rel_rgb:.3e}, from_spec={max_rel_spec:.3e}"
+    );
+    assert!(max_rel_rgb < 1e-5, "from_rgb mismatch: {max_rel_rgb}");
+    assert!(max_rel_spec < 1e-5, "from_spec mismatch: {max_rel_spec}");
 }

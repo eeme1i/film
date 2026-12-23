@@ -6,10 +6,10 @@ use rayon::prelude::*;
 use crate::engine::{FilmTileEngine, MAX_CRYSTALS_PER_CELL, TileResult, TileSpec, TileUniforms};
 use crate::profile::FilmProfile;
 use crate::rng::{
-    CellRng, MAX_PEAK_DENSITY, callier_effective_density, det_exp, pack_crystal_pos_and_r,
-    pack_crystal_props, pow10_neg_screening, reciprocity_efficiency, sample_packed_crystal_count,
-    sample_packed_crystal_pos, solarization_survival_prob, unpack_crystal_pos_and_r,
-    unpack_crystal_props,
+    CellRng, MAX_PEAK_DENSITY, callier_effective_density, det_exp, emulsion_clump_factor,
+    pack_crystal_pos_and_r, pack_crystal_props, pow10_neg_screening, reciprocity_efficiency,
+    sample_packed_crystal_count, sample_packed_crystal_pos, solarization_survival_prob,
+    unpack_crystal_pos_and_r, unpack_crystal_props,
 };
 use crate::scene::IrradianceField;
 
@@ -153,192 +153,155 @@ impl FilmTileEngine for CpuTileEngine {
 
         // Pass 0 (optional): B&W local developer exhaustion chemistry grid
         if u0.chem_enabled != 0 {
+            let bin_area = u0.chem_bin_um * u0.chem_bin_um;
+            let cw_i = u0.chem_w as i32;
+            let ch_i = u0.chem_h as i32;
             for u in &sublayer_uniforms {
                 let n_cells = (u.chem_cell_grid_w as usize) * (u.chem_cell_grid_h as usize);
-                cell_counts.resize(n_cells, 0);
-                cell_crystals.resize(n_cells * stride, [0, 0]);
                 let screening_ref = &screening_od;
-
-                cell_counts
-                    .par_iter_mut()
-                    .zip(cell_crystals.par_chunks_exact_mut(stride))
-                    .enumerate()
-                    .for_each(|(cell_idx, (count_out, crystal_slice))| {
-                        let lx = (cell_idx as u32) % u.chem_cell_grid_w;
-                        let ly = (cell_idx as u32) / u.chem_cell_grid_w;
-                        let global_cx = u.chem_cell_origin_x + (lx as i32);
-                        let global_cy = u.chem_cell_origin_y + (ly as i32);
-
-                        let mut rng =
-                            CellRng::from_cell(u.seed, u.sublayer_index, global_cx, global_cy);
-                        let cell_seed = rng.state_word();
-                        let expected = u.density_per_um2 * u.cell_size_um * u.cell_size_um;
-                        let total_crystals = sample_packed_crystal_count(
-                            &mut rng,
-                            expected,
-                            u.packing_exclusion,
-                            MAX_CRYSTALS_PER_CELL,
-                        );
-                        let (ox_u, oy_u, jitter_q) = if u.packing_exclusion > 0.0 {
-                            (
-                                rng.next_u32(),
-                                rng.next_u32(),
-                                ((1.0 - u.packing_exclusion).clamp(0.0, 1.0) * 32768.0) as i32,
-                            )
+                let n_threads = rayon::current_num_threads().max(1);
+                let chunk_cells = n_cells.div_ceil(n_threads).max(1);
+                let partials: Vec<(Vec<f32>, Vec<f32>)> = (0..n_cells)
+                    .collect::<Vec<_>>()
+                    .par_chunks(chunk_cells)
+                    .map(|chunk| {
+                        let mut local_mass = vec![0.0f32; chem_plane_len];
+                        let mut local_screen = if u.unexposed_shielding_od > 0.0 {
+                            vec![0.0f32; chem_plane_len]
                         } else {
-                            (0u32, 0u32, 0i32)
+                            Vec::new()
                         };
+                        for &cell_idx in chunk {
+                            let lx = (cell_idx as u32) % u.chem_cell_grid_w;
+                            let ly = (cell_idx as u32) / u.chem_cell_grid_w;
+                            let global_cx = u.chem_cell_origin_x + (lx as i32);
+                            let global_cy = u.chem_cell_origin_y + (ly as i32);
 
-                        let mut dev_count = 0u32;
-
-                        for i in 0..total_crystals {
-                            let (rx, ry) = sample_packed_crystal_pos(
+                            let mut rng =
+                                CellRng::from_cell(u.seed, u.sublayer_index, global_cx, global_cy);
+                            let cell_seed = rng.state_word();
+                            let expected = u.density_per_um2 * u.cell_size_um * u.cell_size_um;
+                            let total_crystals = sample_packed_crystal_count(
                                 &mut rng,
-                                i,
-                                ox_u,
-                                oy_u,
-                                jitter_q,
+                                expected,
                                 u.packing_exclusion,
+                                MAX_CRYSTALS_PER_CELL,
                             );
-                            let z = rng.sample_normal();
-                            let radius = u.radius_median_um * det_exp(u.radius_sigma_ln * z);
+                            let (ox_u, oy_u, jitter_q) = if u.packing_exclusion > 0.0 {
+                                (
+                                    rng.next_u32(),
+                                    rng.next_u32(),
+                                    ((1.0 - u.packing_exclusion).clamp(0.0, 1.0) * 32768.0) as i32,
+                                )
+                            } else {
+                                (0u32, 0u32, 0i32)
+                            };
 
-                            let x_um = ((global_cx as f32) + rx) * u.cell_size_um;
-                            let y_um = ((global_cy as f32) + ry) * u.cell_size_um;
-                            let mut irrad = scene.sample_bilinear(x_um, y_um) * u.exposure_scale;
-                            if u.screening_enabled != 0 {
+                            for i in 0..total_crystals {
+                                let (rx, ry) = sample_packed_crystal_pos(
+                                    &mut rng,
+                                    i,
+                                    ox_u,
+                                    oy_u,
+                                    jitter_q,
+                                    u.packing_exclusion,
+                                );
+                                let z = rng.sample_normal();
+                                let radius = u.radius_median_um * det_exp(u.radius_sigma_ln * z);
+
                                 let local_x_um = u.chem_cell_grid_offset_x_um
                                     + ((lx as f32) + rx) * u.cell_size_um;
                                 let local_y_um = u.chem_cell_grid_offset_y_um
                                     + ((ly as f32) + ry) * u.cell_size_um;
-                                irrad *= pow10_neg_screening(sample_chem_screening_bilinear(
-                                    screening_ref,
-                                    u,
-                                    local_x_um,
-                                    local_y_um,
-                                ));
-                            }
-                            irrad *= reciprocity_efficiency(
-                                irrad,
-                                u.exposure_time_s,
-                                u.reciprocity_i_opt,
-                                u.reciprocity_lirf_exp,
-                                u.reciprocity_hirf_exp,
-                            );
+                                let x_um = ((global_cx as f32) + rx) * u.cell_size_um;
+                                let y_um = ((global_cy as f32) + ry) * u.cell_size_um;
+                                let mut irrad = scene.sample_bilinear(x_um, y_um) * u.exposure_scale;
+                                if u.screening_enabled != 0 {
+                                    irrad *= pow10_neg_screening(sample_chem_screening_bilinear(
+                                        screening_ref,
+                                        u,
+                                        local_x_um,
+                                        local_y_um,
+                                    ));
+                                }
+                                irrad *= reciprocity_efficiency(
+                                    irrad,
+                                    u.exposure_time_s,
+                                    u.reciprocity_i_opt,
+                                    u.reciprocity_lirf_exp,
+                                    u.reciprocity_hirf_exp,
+                                );
 
-                            let area = PI * radius * radius;
-                            let lambda = irrad * area * u.quantum_efficiency * u.sensitivity_gain;
+                                let area = PI * radius * radius;
+                                let lambda =
+                                    irrad * area * u.quantum_efficiency * u.sensitivity_gain;
 
-                            let mut dev_rng = CellRng::from_crystal(cell_seed, i);
-                            let u_fog = dev_rng.next_f32();
-                            let mut developed = u_fog < u.fog_probability;
-                            if !developed && lambda > 0.0 {
-                                developed = dev_rng
-                                    .sample_poisson_at_least(lambda, u.activation_threshold);
-                            }
-                            if developed
-                                && u.solarization_threshold > 0.0
-                                && u.solarization_strength > 0.0
-                                && lambda > u.solarization_threshold
-                            {
-                                let u_sol = dev_rng.next_f32();
-                                developed = u_sol
-                                    < solarization_survival_prob(
-                                        lambda,
-                                        u.solarization_threshold,
-                                        u.solarization_strength,
-                                    );
-                            }
+                                let mut dev_rng = CellRng::from_crystal(cell_seed, i);
+                                let u_fog = dev_rng.next_f32();
+                                let mut developed = u_fog < u.fog_probability;
+                                if !developed && lambda > 0.0 {
+                                    developed = dev_rng
+                                        .sample_poisson_at_least(lambda, u.activation_threshold);
+                                }
+                                if developed
+                                    && u.solarization_threshold > 0.0
+                                    && u.solarization_strength > 0.0
+                                    && lambda > u.solarization_threshold
+                                {
+                                    let u_sol = dev_rng.next_f32();
+                                    developed = u_sol
+                                        < solarization_survival_prob(
+                                            lambda,
+                                            u.solarization_threshold,
+                                            u.solarization_strength,
+                                        );
+                                }
 
-                            let r_norm = (radius / u.cell_size_um).clamp(0.0, 1.0);
-                            if developed {
-                                let clump_r = radius * u.clump_radius_scale;
-                                let clump_r_norm = (clump_r / u.cell_size_um).clamp(0.0, 1.0);
-                                let raw_d = (u.peak_density / MAX_PEAK_DENSITY).clamp(0.0, 1.0);
-                                let density_norm = if u.peak_density > 0.0 {
-                                    raw_d.max(1.0 / 65535.0)
-                                } else {
-                                    0.0
-                                };
-                                crystal_slice[dev_count as usize] = [
-                                    pack_crystal_pos_and_r(rx, ry, r_norm),
-                                    pack_crystal_props(clump_r_norm, density_norm),
-                                ];
-                                dev_count += 1;
-                            } else if u.unexposed_shielding_od > 0.0 {
-                                crystal_slice[dev_count as usize] = [
-                                    pack_crystal_pos_and_r(rx, ry, r_norm),
-                                    pack_crystal_props(0.0, 0.0),
-                                ];
-                                dev_count += 1;
-                            }
-                        }
-                        *count_out = dev_count;
-                    });
-
-                let cell_counts_ref = &cell_counts;
-                let cell_crystals_ref = &cell_crystals;
-                let bin_area = u.chem_bin_um * u.chem_bin_um;
-                chem_a
-                    .par_iter_mut()
-                    .zip(screening_od[..chem_plane_len].par_iter_mut())
-                    .enumerate()
-                    .for_each(|(idx, (acc, screen_acc))| {
-                        let bx = (idx as u32) % u.chem_w;
-                        let by = (idx as u32) / u.chem_w;
-                        let x0 = (bx as f32) * u.chem_bin_um;
-                        let x1 = x0 + u.chem_bin_um;
-                        let y0 = (by as f32) * u.chem_bin_um;
-                        let y1 = y0 + u.chem_bin_um;
-
-                        let cell_to_chem_x = u.chem_cell_grid_offset_x_um;
-                        let cell_to_chem_y = u.chem_cell_grid_offset_y_um;
-                        let lx0 = (((x0 - cell_to_chem_x) / u.cell_size_um).floor() as i32 - 1)
-                            .max(0);
-                        let lx1 = (((x1 - cell_to_chem_x) / u.cell_size_um).floor() as i32 + 1)
-                            .min((u.chem_cell_grid_w as i32) - 1);
-                        let ly0 = (((y0 - cell_to_chem_y) / u.cell_size_um).floor() as i32 - 1)
-                            .max(0);
-                        let ly1 = (((y1 - cell_to_chem_y) / u.cell_size_um).floor() as i32 + 1)
-                            .min((u.chem_cell_grid_h as i32) - 1);
-
-                        let mut mass = 0.0f32;
-                        let mut screen_mass = 0.0f32;
-                        for ly in ly0..=ly1 {
-                            for lx in lx0..=lx1 {
-                                let cell_idx = (ly as u32) * u.chem_cell_grid_w + (lx as u32);
-                                let count = cell_counts_ref[cell_idx as usize];
-                                let base = (cell_idx as usize) * stride;
-                                for c in 0..(count as usize) {
-                                    let packed = cell_crystals_ref[base + c];
-                                    let (rx, ry, unexposed_r_norm) =
-                                        unpack_crystal_pos_and_r(packed[0]);
-                                    let cx_um =
-                                        cell_to_chem_x + ((lx as f32) + rx) * u.cell_size_um;
-                                    let cy_um =
-                                        cell_to_chem_y + ((ly as f32) + ry) * u.cell_size_um;
-                                    if cx_um >= x0 && cx_um < x1 && cy_um >= y0 && cy_um < y1 {
-                                        let (r_norm, d_norm) = unpack_crystal_props(packed[1]);
-                                        let peak_d = d_norm * MAX_PEAK_DENSITY;
-                                        if peak_d > 0.0 {
-                                            let clump_r = r_norm * u.cell_size_um;
-                                            let silver_area = (PI / 3.0) * clump_r * clump_r;
-                                            mass += silver_area * peak_d;
-                                        }
-                                        if u.unexposed_shielding_od > 0.0 {
-                                            let base_r = unexposed_r_norm * u.cell_size_um;
-                                            let crystal_area = (PI / 3.0) * base_r * base_r;
-                                            screen_mass += crystal_area * u.unexposed_shielding_od;
-                                        }
+                                let c_bx = (local_x_um / u.chem_bin_um).floor() as i32;
+                                let c_by = (local_y_um / u.chem_bin_um).floor() as i32;
+                                if c_bx >= 0 && c_by >= 0 && c_bx < cw_i && c_by < ch_i {
+                                    let bin_idx =
+                                        (c_by as usize) * (u.chem_w as usize) + (c_bx as usize);
+                                    if developed {
+                                        let clump_mod = emulsion_clump_factor(
+                                            u.seed ^ 0xA511_E9B3u32,
+                                            x_um,
+                                            y_um,
+                                            u.grain_clumping,
+                                        );
+                                        let clump_r = (radius
+                                            * u.clump_radius_scale
+                                            * (0.90 + 0.10 * clump_mod.clamp(0.5, 1.8)))
+                                        .min(u.cell_size_um);
+                                        let eff_density =
+                                            (u.peak_density * clump_mod).min(MAX_PEAK_DENSITY);
+                                        local_mass[bin_idx] +=
+                                            (PI * 0.5) * clump_r * clump_r * eff_density;
+                                    }
+                                    if u.unexposed_shielding_od > 0.0 {
+                                        let base_r = radius.min(u.cell_size_um);
+                                        local_screen[bin_idx] += (PI / 3.0)
+                                            * base_r
+                                            * base_r
+                                            * u.unexposed_shielding_od;
                                     }
                                 }
                             }
                         }
-                        *acc += mass / bin_area;
-                        if u.unexposed_shielding_od > 0.0 {
-                            *screen_acc += screen_mass / bin_area;
+                        (local_mass, local_screen)
+                    })
+                    .collect();
+
+                for (lm, ls) in partials {
+                    for (dst, src) in chem_a.iter_mut().zip(lm.iter()) {
+                        *dst += *src / bin_area;
+                    }
+                    if u.unexposed_shielding_od > 0.0 {
+                        for (dst, src) in screening_od[..chem_plane_len].iter_mut().zip(ls.iter()) {
+                            *dst += *src / bin_area;
                         }
-                    });
+                    }
+                }
             }
             screening_od.fill(0.0);
 
@@ -484,7 +447,7 @@ impl FilmTileEngine for CpuTileEngine {
 
                         let r_norm = (radius / u.cell_size_um).clamp(0.0, 1.0);
                         if developed {
-                            let (eff_density, eff_clump_r) = if u.chem_enabled != 0 {
+                            let (mut eff_density, mut eff_clump_r) = if u.chem_enabled != 0 {
                                 let local_x_um =
                                     u.cell_grid_offset_x_um + ((lx as f32) + rx) * u.cell_size_um;
                                 let local_y_um =
@@ -501,6 +464,14 @@ impl FilmTileEngine for CpuTileEngine {
                             } else {
                                 (u.peak_density, radius * u.clump_radius_scale)
                             };
+                            let clump_mod = emulsion_clump_factor(
+                                u.seed ^ 0xA511_E9B3u32,
+                                x_um,
+                                y_um,
+                                u.grain_clumping,
+                            );
+                            eff_density = (eff_density * clump_mod).min(MAX_PEAK_DENSITY);
+                            eff_clump_r *= 0.90 + 0.10 * clump_mod.clamp(0.5, 1.8);
                             let clump_r_norm = (eff_clump_r / u.cell_size_um).clamp(0.0, 1.0);
                             let raw_d = (eff_density / MAX_PEAK_DENSITY).clamp(0.0, 1.0);
                             let density_norm = if u.peak_density > 0.0 {
@@ -585,7 +556,7 @@ impl FilmTileEngine for CpuTileEngine {
                                     let r2 = clump_r * clump_r;
                                     if dist2 < r2 {
                                         let t = 1.0 - dist2 / r2;
-                                        added_d += peak_d * t * t;
+                                        added_d += peak_d * t * t * (3.0 - 2.0 * t);
                                     }
                                 }
                                 if u.unexposed_shielding_od > 0.0 {

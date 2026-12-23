@@ -1,3 +1,4 @@
+use film::engine::FilmTileEngine;
 use film::engine::cpu::CpuTileEngine;
 use film::engine::wgpu_engine::WgpuTileEngine;
 use film::profile::{BayerProfile, FilmProfile};
@@ -125,4 +126,41 @@ fn pipelined_gpu_matches_cpu_multi_tile() {
         "peak GPU memory out of bounds: {} bytes",
         gpu_out.peak_gpu_bytes
     );
+}
+
+#[test]
+fn profile_timing_collects_host_and_gpu_telemetry() {
+    let profile = FilmProfile::default_bw().expect("default profile");
+    let scene = IrradianceField::synthetic_chart(1.0, 1.0, 128, 128);
+    let crop = CropRect {
+        x_mm: 0.1,
+        y_mm: 0.1,
+        w_mm: 0.128,
+        h_mm: 0.128,
+    };
+    let cfg = RenderConfig {
+        crop,
+        px_per_mm: 250.0,
+        tile_core_um: 128.0,
+        exposure_scale: 1.0,
+        seed: 7,
+        verbose: false,
+    };
+
+    let mut gpu = WgpuTileEngine::new().expect("wgpu adapter/device");
+    assert!(gpu.timing_summary().is_none());
+
+    gpu.set_profile_timing(true);
+    let out = render_tiled(&mut gpu, &scene, &profile, cfg).expect("profiled render");
+    let timing = out.timing.expect("timing summary present when enabled");
+    assert_eq!(timing.tiles, 1);
+    assert!(timing.memory.is_some());
+    if timing.gpu_timestamps_supported {
+        assert!(!timing.gpu_passes.is_empty());
+        let total_gpu_ms: f64 = timing.gpu_passes.iter().map(|p| p.gpu_ms).sum();
+        assert!(
+            total_gpu_ms > 0.0,
+            "expected positive GPU pass time, got {total_gpu_ms}"
+        );
+    }
 }

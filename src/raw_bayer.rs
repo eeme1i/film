@@ -550,7 +550,7 @@ pub fn recover_clipped_highlights(mosaic: &mut RawMosaic, cfg: &BayerProfile) {
     let w = mosaic.width as usize;
     let h = mosaic.height as usize;
     let n = w * h;
-    if n == 0 {
+    if n == 0 || !mosaic.clipped.contains(&1) {
         return;
     }
 

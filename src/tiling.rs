@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::engine::color::ColorFilmTileEngine;
-use crate::engine::{FilmTileEngine, TileSpec};
+use crate::engine::{EngineTimingSummary, FilmTileEngine, TileSpec};
 use crate::profile::FilmProfile;
 use crate::scene::{IrradianceField, RgbIrradianceField};
 
@@ -51,6 +51,7 @@ pub struct RenderOutput {
     pub tiles_rendered: usize,
     pub peak_gpu_bytes: usize,
     pub elapsed: Duration,
+    pub timing: Option<EngineTimingSummary>,
 }
 
 /// Partitions a cropped region of the film plane into seamless overlapping tiles.
@@ -83,8 +84,24 @@ pub fn plan_tiles(
         .filter(|s| s.unexposed_shielding_od > 0.0)
         .map(|s| s.cell_size_um)
         .fold(0.0f32, f32::max);
-    let psf_margin_um =
-        (3.5 * profile.scanner.psf_sigma_um).ceil() + max_shield_cell.ceil() + 2.0 * texel_um;
+    let max_dye_sigma = if profile.mode == crate::profile::FilmMode::ColorNegative {
+        profile
+            .chemistry
+            .dye_diffusion_sigma_um
+            .into_iter()
+            .fold(0.0f32, f32::max)
+    } else {
+        0.0
+    };
+    let dye_margin_um = if max_dye_sigma > 0.0 {
+        (3.0 * max_dye_sigma).ceil()
+    } else {
+        0.0
+    };
+    let psf_margin_um = (3.5 * profile.scanner.psf_sigma_um).ceil()
+        + max_shield_cell.ceil()
+        + dye_margin_um
+        + 2.0 * texel_um;
 
     let mut tiles = Vec::new();
     let mut y0 = 0u32;
@@ -172,6 +189,7 @@ pub fn render_tiled(
     }
 
     let mut completed = 0usize;
+    let mut stitch_ms = 0.0f64;
     let progress_step = if n_tiles > 256 { 128 } else if n_tiles > 64 { 32 } else { 16 };
 
     engine.simulate_tiles(
@@ -181,6 +199,7 @@ pub fn render_tiled(
         cfg.exposure_scale,
         cfg.seed,
         &mut |_idx, tile, res| {
+            let t_stitch = Instant::now();
             total_crystals += res.estimated_crystals;
 
             for ly in 0..tile.out_h {
@@ -191,6 +210,7 @@ pub fn render_tiled(
                     &res.readout_transmittance[src_row..src_row + (tile.out_w as usize)],
                 );
             }
+            stitch_ms += t_stitch.elapsed().as_secs_f64() * 1000.0;
 
             completed += 1;
             if cfg.verbose && (completed.is_multiple_of(progress_step) || completed == n_tiles) {
@@ -198,6 +218,11 @@ pub fn render_tiled(
             }
         },
     )?;
+
+    let mut timing = engine.timing_summary();
+    if let Some(ref mut t) = timing {
+        t.host_stitch_ms = stitch_ms;
+    }
 
     Ok(RenderOutput {
         width: out_w,
@@ -207,6 +232,7 @@ pub fn render_tiled(
         tiles_rendered: n_tiles,
         peak_gpu_bytes: engine.peak_gpu_memory_bytes(),
         elapsed: start.elapsed(),
+        timing,
     })
 }
 
@@ -220,6 +246,7 @@ pub struct ColorRenderOutput {
     pub tiles_rendered: usize,
     pub peak_gpu_bytes: usize,
     pub elapsed: Duration,
+    pub timing: Option<EngineTimingSummary>,
 }
 
 /// Streams all planned tiles through `engine` and stitches the RGB transmittance image.
@@ -250,6 +277,7 @@ pub fn render_tiled_color(
     }
 
     let mut completed = 0usize;
+    let mut stitch_ms = 0.0f64;
     let progress_step = if n_tiles > 256 { 128 } else if n_tiles > 64 { 32 } else { 16 };
 
     engine.simulate_tiles(
@@ -259,6 +287,7 @@ pub fn render_tiled_color(
         cfg.exposure_scale,
         cfg.seed,
         &mut |_idx, tile, res| {
+            let t_stitch = Instant::now();
             total_crystals += res.estimated_crystals;
 
             for ly in 0..tile.out_h {
@@ -269,6 +298,7 @@ pub fn render_tiled_color(
                     &res.readout_transmittance[src_row..src_row + (tile.out_w as usize)],
                 );
             }
+            stitch_ms += t_stitch.elapsed().as_secs_f64() * 1000.0;
 
             completed += 1;
             if cfg.verbose && (completed.is_multiple_of(progress_step) || completed == n_tiles) {
@@ -276,6 +306,11 @@ pub fn render_tiled_color(
             }
         },
     )?;
+
+    let mut timing = engine.timing_summary();
+    if let Some(ref mut t) = timing {
+        t.host_stitch_ms = stitch_ms;
+    }
 
     Ok(ColorRenderOutput {
         width: out_w,
@@ -285,5 +320,6 @@ pub fn render_tiled_color(
         tiles_rendered: n_tiles,
         peak_gpu_bytes: engine.peak_gpu_memory_bytes(),
         elapsed: start.elapsed(),
+        timing,
     })
 }
